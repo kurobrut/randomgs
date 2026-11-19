@@ -19,36 +19,42 @@ local HouseDB = Fsys("HouseDB")
 local ClientData = Fsys("ClientData")
 local Router = Fsys("RouterClient")
 
+-- Delta compatibility: restore the expected executor thread identity (2).
+-- This does not grant Plugin capability or bypass Roblox security restrictions.
+local identitySetter
+if type(setthreadidentity) == "function" then
+	identitySetter = setthreadidentity
+elseif type(set_thread_identity) == "function" then
+	identitySetter = set_thread_identity
+elseif type(setidentity) == "function" then
+	identitySetter = setidentity
+elseif type(syn) == "table" and type(syn.set_thread_identity) == "function" then
+	identitySetter = syn.set_thread_identity
+end
+
+local identityWarningShown = false
 local function restoreIdentity()
-	local setId = setthreadidentity or set_thread_identity or setidentity
-		or (syn and syn.set_thread_identity)
-	if type(setId) == "function" then
-		pcall(setId, 8)
+	if not identitySetter then
+		if not identityWarningShown then
+			identityWarningShown = true
+			warn("[Cubix] This Delta environment does not expose a supported thread-identity setter")
+		end
+		return false
 	end
+
+	local ok, err = pcall(identitySetter, 2)
+	if not ok and not identityWarningShown then
+		identityWarningShown = true
+		warn("[Cubix] Could not set thread identity to 2: " .. tostring(err))
+	end
+	return ok
 end
 
-local function withIdentity(module)
-	if type(module) ~= "table" then return module end
-	return setmetatable({}, {
-		__index = function(_, key)
-			local value = module[key]
-			if type(value) == "function" then
-				return function(...)
-					restoreIdentity()
-					return value(...)
-				end
-			end
-			return value
-		end,
-		__newindex = function(_, key, value) module[key] = value end,
-	})
-end
-
-router = withIdentity(router)
-cd = withIdentity(cd)
-Router = withIdentity(Router)
-ClientData = withIdentity(ClientData)
+-- Apply identity 2 before initializing the UI library.
 restoreIdentity()
+
+-- Keep the original Roblox modules instead of wrapping their methods.
+-- This avoids proxy/metatable side effects across different executors.
 
 
 local plr = Players.LocalPlayer
@@ -148,518 +154,8 @@ local function ensureTradeLicenseInHotbar()
 	return true, "assigned"
 end
 
-local function initializeHouseTradeQueue(ctx)
-	--// CUBIX: PLAYER-SPECIFIC HOUSE TRADE QUEUE
-	local HouseTradeQueueTab = ctx.Window:CreateTab("House Trade Queue", "users")
-	local houseTradeQueue = {}
-	local houseTradeRunning = false
-	local houseTradeStopRequested = false
-	local queueSelectedPlayer = nil
-	local queueSelectedHouses = {}
-	local queuePlayerDropdown
-	local queueHouseDropdown
-	local queueStatusLabel
-	local queueStateLabel
-	local queueCurrentLabel
-	local queueProgressLabel
-	local queueRecipientLabel
-	local queueSearchText = ""
-	local queueCompleted = 0
-	local queueTotal = 0
-	local currentQueueEntry = nil
-	local currentHouseListed = false
-
-	local function queueNotify(title, content, duration)
-		pcall(function()
-			ctx.Rayfield:Notify({ Title = title, Content = content, Duration = duration or 3 })
-		end)
-	end
-
-	local function setLabel(label, value)
-		if not label then return end
-		pcall(function() label:Set(value) end)
-	end
-
-	local function setQueueState(value)
-		setLabel(queueStateLabel, "Status: " .. value)
-	end
-
-	local function setQueueCurrent(value)
-		setLabel(queueCurrentLabel, "Current: " .. value)
-	end
-
-	local function setQueueProgress()
-		setLabel(queueProgressLabel, houseTradeRunning
-			and ("Progress: " .. queueCompleted .. "/" .. queueTotal .. " traded")
-			or "Progress: -")
-	end
-
-	local function setQueueRecipient()
-		setLabel(queueRecipientLabel, "Selected Player: " .. (queueSelectedPlayer or "None"))
-	end
-
-	local function queuePlayerIsOnline(username)
-		for _, player in ipairs(ctx.Players:GetPlayers()) do
-			if player ~= ctx.Players.LocalPlayer and string.lower(player.Name) == string.lower(tostring(username)) then
-				return player
-			end
-		end
-		return nil
-	end
-
-	local function sortQueueByAvailability()
-		local indexed = {}
-		for index, entry in ipairs(houseTradeQueue) do
-			table.insert(indexed, {
-				entry = entry,
-				index = index,
-				available = queuePlayerIsOnline(entry.player) ~= nil,
-			})
-		end
-		table.sort(indexed, function(a, b)
-			if a.available ~= b.available then
-				return a.available
-			end
-			return a.index < b.index
-		end)
-		for index, item in ipairs(indexed) do
-			houseTradeQueue[index] = item.entry
-		end
-	end
-
-	local function updateHouseTradeQueueLabel()
-		sortQueueByAvailability()
-		if not queueStatusLabel then return end
-		local lines = {}
-		for index, entry in ipairs(houseTradeQueue) do
-			local marker = (index == 1 and houseTradeRunning) and "▶ " or "• "
-			local availability = queuePlayerIsOnline(entry.player) and "[AVAILABLE]" or "[OFFLINE]"
-			table.insert(lines, marker .. tostring(index) .. ". " .. tostring(entry.name) .. "  →  " .. tostring(entry.player) .. "  " .. availability)
-		end
-		setLabel(queueStatusLabel, "Trade Queue (" .. #houseTradeQueue .. ")\n" ..
-			(#lines > 0 and table.concat(lines, "\n") or "Queue is empty."))
-	end
-
-	local function getFilteredPlayers()
-		local allPlayers = ctx.getPlayers()
-		local filtered = {}
-		local query = string.lower(queueSearchText)
-		for _, username in ipairs(allPlayers) do
-			if username == "None" or username == "No Players Online" or query == ""
-				or string.find(string.lower(tostring(username)), query, 1, true) then
-				table.insert(filtered, username)
-			end
-		end
-		if #filtered == 0 then table.insert(filtered, "No Players Online") end
-		return filtered
-	end
-
-	local function refreshQueuePlayers()
-		pcall(function()
-			queuePlayerDropdown:Refresh(getFilteredPlayers(), true)
-			if queueSelectedPlayer then
-				queuePlayerDropdown:Set(queueSelectedPlayer)
-			elseif queueSearchText == "" then
-				queuePlayerDropdown:Set("None")
-			end
-		end)
-	end
-
-	local function refreshQueueHouses()
-		-- The main owned-house refresh updates the shared list/map and the other tabs.
-		pcall(ctx.refreshOwnedHouses)
-
-		-- Preserve the current multi-selection while updating the options.
-		local selectedIds = {}
-		for _, selected in ipairs(queueSelectedHouses) do
-			selectedIds[tostring(selected.id)] = true
-		end
-
-		local owned = {}
-		local refreshedSelection = {}
-		for _, name in ipairs(ctx.ownedHouseList or {}) do
-			local id = ctx.ownedHouseMap[name]
-			if id ~= nil then
-				owned[tostring(id)] = true
-				if selectedIds[tostring(id)] then
-					table.insert(refreshedSelection, { id = id, name = name })
-				end
-			end
-		end
-		queueSelectedHouses = refreshedSelection
-
-		pcall(function()
-			queueHouseDropdown:Refresh(ctx.ownedHouseList or {}, true)
-		end)
-
-		-- Remove queued entries only when their houses are no longer owned.
-		for i = #houseTradeQueue, 1, -1 do
-			if not owned[tostring(houseTradeQueue[i].id)] then
-				if not (houseTradeRunning and i == 1) then
-					table.remove(houseTradeQueue, i)
-				end
-			end
-		end
-		updateHouseTradeQueueLabel()
-	end
-
-	HouseTradeQueueTab:CreateSection("Trade Setup")
-	queueRecipientLabel = HouseTradeQueueTab:CreateLabel("Selected Player: None", "user")
-
-	HouseTradeQueueTab:CreateInput({
-		Name = "Search Player",
-		PlaceholderText = "Type username to search...",
-		RemoveTextAfterFocusLost = false,
-		Callback = function(value)
-			queueSearchText = tostring(value or "")
-			refreshQueuePlayers()
-		end,
-	})
-
-	queuePlayerDropdown = HouseTradeQueueTab:CreateDropdown({
-		Name = "Select Player",
-		Options = getFilteredPlayers(),
-		CurrentOption = "None",
-		MultipleOptions = false,
-		Callback = function(option)
-			local value = type(option) == "table" and option[1] or option
-			if value == "None" or value == "No Players Online" then
-				queueSelectedPlayer = nil
-			else
-				queueSelectedPlayer = value
-			end
-			setQueueRecipient()
-		end,
-	})
-
-	HouseTradeQueueTab:CreateSection("Owned Houses")
-	queueHouseDropdown = HouseTradeQueueTab:CreateDropdown({
-		Name = "Select Houses",
-		Options = ctx.ownedHouseList or {},
-		CurrentOption = {},
-		MultipleOptions = true,
-		Callback = function(options)
-			queueSelectedHouses = {}
-			if type(options) == "string" then options = { options } end
-			for _, name in ipairs(options or {}) do
-				local id = ctx.ownedHouseMap[name]
-				if id then table.insert(queueSelectedHouses, { id = id, name = name }) end
-			end
-		end,
-	})
-
-	HouseTradeQueueTab:CreateButton({
-		Name = "Add Selected Houses To Trade Queue",
-		Callback = function()
-			if not queueSelectedPlayer then
-				return queueNotify("House Trade Queue", "Select an online player first.")
-			end
-			if not ctx.Players:FindFirstChild(queueSelectedPlayer) then
-				return queueNotify("House Trade Queue", queueSelectedPlayer .. " is not in this server.")
-			end
-			if #queueSelectedHouses == 0 then
-				return queueNotify("House Trade Queue", "Select at least one house.")
-			end
-			if houseTradeRunning then
-				return queueNotify("House Trade Queue", "Stop the queue before changing assignments.")
-			end
-
-			local added = 0
-			for _, selectedHouse in ipairs(queueSelectedHouses) do
-				local exists = false
-				for _, entry in ipairs(houseTradeQueue) do
-					if tostring(entry.id) == tostring(selectedHouse.id) then
-						exists = true
-						break
-					end
-				end
-				if not exists then
-					table.insert(houseTradeQueue, {
-						id = selectedHouse.id,
-						name = selectedHouse.name,
-						player = queueSelectedPlayer,
-					})
-					added += 1
-				end
-			end
-
-			queueSelectedHouses = {}
-			pcall(function() queueHouseDropdown:Set({}) end)
-			updateHouseTradeQueueLabel()
-			queueNotify("House Trade Queue", added .. " house(s) added for " .. queueSelectedPlayer)
-		end,
-	})
-
-	queueStatusLabel = HouseTradeQueueTab:CreateLabel("Trade Queue (0)\nQueue is empty.", "list")
-	HouseTradeQueueTab:CreateButton({
-		Name = "Remove Last Queue Entry",
-		Callback = function()
-			if houseTradeRunning then return queueNotify("House Trade Queue", "Stop the active queue first.") end
-			if #houseTradeQueue == 0 then return queueNotify("House Trade Queue", "Queue is empty.") end
-			local removed = table.remove(houseTradeQueue)
-			updateHouseTradeQueueLabel()
-			queueNotify("House Trade Queue", "Removed " .. tostring(removed.name))
-		end,
-	})
-	HouseTradeQueueTab:CreateButton({
-		Name = "Clear Trade Queue",
-		Callback = function()
-			if houseTradeRunning then return queueNotify("House Trade Queue", "Stop the active queue first.") end
-			table.clear(houseTradeQueue)
-			updateHouseTradeQueueLabel()
-			queueNotify("House Trade Queue", "Queue cleared.")
-		end,
-	})
-
-	HouseTradeQueueTab:CreateSection("Live Status")
-	queueStateLabel = HouseTradeQueueTab:CreateLabel("Status: Idle", "activity")
-	queueCurrentLabel = HouseTradeQueueTab:CreateLabel("Current: -", "home")
-	queueProgressLabel = HouseTradeQueueTab:CreateLabel("Progress: -", "trending-up")
-
-	local function unlistCurrentHouse()
-		if not currentHouseListed then return true end
-		local ok, err = pcall(function()
-			ctx.Router.get("HousingAPI/UnlistHouse"):InvokeServer()
-		end)
-		currentHouseListed = false
-		if not ok then
-			warn("[Cubix] Could not unlist the stopped queue house:", err)
-		end
-		return ok
-	end
-
-	local function queueProcessHouse(entry)
-		local id, name, username = entry.id, entry.name, entry.player
-		if not ctx.getOwnedHouseById(id) then return false, "House is no longer owned." end
-		if not queuePlayerIsOnline(username) then return false, username .. " is not online." end
-
-		setQueueState("Spawning " .. name)
-		setQueueCurrent(name .. " → " .. username)
-		local spawnOk, spawnError = pcall(function()
-			ctx.Router.get("HousingAPI/SpawnHouse"):FireServer(id)
-		end)
-		if not spawnOk then return false, "Spawn failed: " .. tostring(spawnError) end
-
-		local spawnWaitStarted = tick()
-		local houseSpawned = false
-		while tick() - spawnWaitStarted < 15 and not houseTradeStopRequested do
-			local interiorOk, interior = pcall(function()
-				return ctx.ClientData.get("house_interior")
-			end)
-			if interiorOk and interior then
-				local interiorId = interior.house_id or interior.houseId
-				if tostring(interiorId) == tostring(id) then
-					houseSpawned = true
-					break
-				end
-			end
-			task.wait(0.4)
-		end
-		if houseTradeStopRequested then return false, "Stopped." end
-		if not houseSpawned then return false, "House spawn timed out." end
-		if not queuePlayerIsOnline(username) then return false, username .. " left the server." end
-
-		ctx.setSelectedPlayer(username)
-		ctx.setAutoTradeEnabled(true)
-		ctx.resetActiveTrade()
-
-		setQueueState("Listing " .. name)
-		local listOk, listResult = pcall(function()
-			return ctx.Router.get("HousingAPI/ListHouse"):InvokeServer(id)
-		end)
-		if not listOk then return false, "Listing failed: " .. tostring(listResult) end
-		currentHouseListed = true
-
-		setQueueState("Listed for " .. username)
-		-- The trade queue is event/poll driven. Stop immediately cancels this wait.
-		local started = tick()
-		while not houseTradeStopRequested do
-			if not queuePlayerIsOnline(username) then
-				return false, username .. " left the server."
-			end
-			if not ctx.getOwnedHouseById(id) then
-				currentHouseListed = false
-				return true
-			end
-			if tick() - started >= 300 then
-				return false, "Trade timed out."
-			end
-			task.wait(0.35)
-		end
-		return false, "Stopped."
-	end
-
-	HouseTradeQueueTab:CreateSection("Controls")
-	HouseTradeQueueTab:CreateButton({
-		Name = "START HOUSE TRADE QUEUE",
-		Callback = function()
-			if houseTradeRunning then return queueNotify("House Trade Queue", "Queue is already running.") end
-			if #houseTradeQueue == 0 then return queueNotify("House Trade Queue", "Add houses first.") end
-			if ctx.tradingRunning() or ctx.autoPasteRunning() or ctx.autoTradeLoopRunning() then
-				return queueNotify("House Trade Queue", "Stop the other house/trading process first.")
-			end
-
-			-- Keep every assignment, but prioritize recipients who are online now.
-			sortQueueByAvailability()
-			local hasAvailableRecipient = false
-			for _, entry in ipairs(houseTradeQueue) do
-				if queuePlayerIsOnline(entry.player) then
-					hasAvailableRecipient = true
-					break
-				end
-			end
-			if not hasAvailableRecipient then
-				return queueNotify("House Trade Queue", "No assigned recipients are currently online. Your queue was kept.")
-			end
-
-			houseTradeRunning = true
-			houseTradeStopRequested = false
-			queueCompleted = 0
-			queueTotal = #houseTradeQueue
-			currentQueueEntry = nil
-			currentHouseListed = false
-			local previousPlayer = ctx.getSelectedPlayer()
-			local previousAutoTrade = ctx.getAutoTradeEnabled()
-
-			setQueueState("Running")
-			setQueueProgress()
-			updateHouseTradeQueueLabel()
-
-			task.spawn(function()
-				local failureMessage = nil
-				local stoppedEntry = nil
-				while #houseTradeQueue > 0 and not houseTradeStopRequested do
-					sortQueueByAvailability()
-					local entry = houseTradeQueue[1]
-					currentQueueEntry = entry
-					setQueueCurrent(entry.name .. " → " .. entry.player)
-
-					if not queuePlayerIsOnline(entry.player) then
-						failureMessage = "No queued recipients are currently online."
-						updateHouseTradeQueueLabel()
-						break
-					end
-
-					local success, reason = queueProcessHouse(entry)
-					if success then
-						queueNotify("House Trade Queue", entry.name .. " traded to " .. entry.player)
-						if houseTradeQueue[1] == entry then table.remove(houseTradeQueue, 1) end
-						queueCompleted += 1
-						setQueueProgress()
-						updateHouseTradeQueueLabel()
-					elseif houseTradeStopRequested then
-						stoppedEntry = entry
-						unlistCurrentHouse()
-						if houseTradeQueue[1] == entry then table.remove(houseTradeQueue, 1) end
-						updateHouseTradeQueueLabel()
-						break
-					else
-						local reasonText = tostring(reason)
-						local recipientUnavailable = string.find(reasonText, "is not online", 1, true)
-							or string.find(reasonText, "left the server", 1, true)
-						if recipientUnavailable then
-							if houseTradeQueue[1] == entry then
-								table.remove(houseTradeQueue, 1)
-								table.insert(houseTradeQueue, entry)
-							end
-							local anotherAvailable = false
-							for _, pendingEntry in ipairs(houseTradeQueue) do
-								if queuePlayerIsOnline(pendingEntry.player) then
-									anotherAvailable = true
-									break
-								end
-							end
-							currentQueueEntry = nil
-							if anotherAvailable then
-								failureMessage = nil
-								updateHouseTradeQueueLabel()
-								task.wait(0.5)
-								continue
-							end
-							failureMessage = "Paused: all remaining recipients are offline."
-							updateHouseTradeQueueLabel()
-							break
-						else
-							failureMessage = entry.name .. ": " .. reasonText
-							break
-						end
-					end
-					currentQueueEntry = nil
-					task.wait(0.5)
-				end
-
-				if houseTradeStopRequested and currentQueueEntry and not stoppedEntry then
-					stoppedEntry = currentQueueEntry
-					unlistCurrentHouse()
-					if houseTradeQueue[1] == stoppedEntry then table.remove(houseTradeQueue, 1) end
-				end
-
-				ctx.setSelectedPlayer(previousPlayer)
-				ctx.setAutoTradeEnabled(previousAutoTrade)
-				ctx.resetActiveTrade()
-				houseTradeRunning = false
-				houseTradeStopRequested = false
-				currentQueueEntry = nil
-				currentHouseListed = false
-				updateHouseTradeQueueLabel()
-				setQueueCurrent("-")
-				setQueueProgress()
-
-				if stoppedEntry then
-					setQueueState("Stopped - current house removed")
-					queueNotify("House Trade Queue", stoppedEntry.name .. " was unlisted and removed from the trade queue.")
-				elseif failureMessage then
-					setQueueState("Paused - " .. failureMessage)
-					queueNotify("House Trade Queue", failureMessage .. " Remaining entries were kept.", 5)
-				elseif #houseTradeQueue == 0 then
-					setQueueState("Finished")
-					queueNotify("House Trade Queue", "All queued houses completed.")
-				else
-					setQueueState("Idle")
-				end
-			end)
-		end,
-	})
-
-	HouseTradeQueueTab:CreateButton({
-		Name = "STOP CURRENT HOUSE",
-		Callback = function()
-			if not houseTradeRunning then return queueNotify("House Trade Queue", "Queue is not running.") end
-			houseTradeStopRequested = true
-			setQueueState("Stopping and removing current house...")
-			queueNotify("House Trade Queue", "Stopping current house, unlisting it, and removing it from the queue.")
-		end,
-	})
-
-	-- Initial population; subsequent updates are event-driven only.
-	refreshQueuePlayers()
-	refreshQueueHouses()
-
-	-- Match the other player dropdowns: refresh only when a player joins/leaves.
-	ctx.Players.PlayerAdded:Connect(function()
-		task.defer(function()
-			refreshQueuePlayers()
-			updateHouseTradeQueueLabel()
-		end)
-	end)
-	ctx.Players.PlayerRemoving:Connect(function()
-		task.defer(function()
-			refreshQueuePlayers()
-			updateHouseTradeQueueLabel()
-		end)
-	end)
-
-	-- Match the other owned-house dropdowns: refresh on house_manager changes.
-	pcall(function()
-		ctx.ClientData.register_callback_plus_existing("house_manager", function()
-			refreshQueueHouses()
-		end)
-	end)
-
-	updateHouseTradeQueueLabel()
-end
-
-local function loadMain()
+do -- Cubix startup block
+	restoreIdentity()
 	local fetchOk, rayfieldSource = pcall(function()
 		return game:HttpGet("https://sirius.menu/rayfield")
 	end)
@@ -670,11 +166,33 @@ local function loadMain()
 	if not rayfieldChunk then
 		error("Failed to compile Rayfield: " .. tostring(compileError))
 	end
+	-- Delta compatibility: Rayfield optionally uses cloneref(service). Some Delta
+	-- builds expose cloneref but reject valid service references. Temporarily disable
+	-- that optional optimization while Rayfield initializes so it uses game:GetService()
+	-- references directly. Restore the executor function immediately afterward.
+	local sharedEnv = (type(getgenv) == "function" and getgenv()) or _G
+	local originalCloneRef = sharedEnv and sharedEnv.cloneref
+	local cloneRefWasDisabled = false
+	if sharedEnv and type(originalCloneRef) == "function" then
+		local disabledOk = pcall(function()
+			sharedEnv.cloneref = nil
+		end)
+		cloneRefWasDisabled = disabledOk
+	end
+
 	local runOk, Rayfield = pcall(rayfieldChunk)
+
+	if cloneRefWasDisabled then
+		pcall(function()
+			sharedEnv.cloneref = originalCloneRef
+		end)
+	end
+
 	if not runOk or not Rayfield then
 		error("Failed to initialize Rayfield: " .. tostring(Rayfield))
 	end
 
+	restoreIdentity()
 	local Window = Rayfield:CreateWindow({
 		Name = "Cubix . House Cloner ",
 		LoadingTitle = "Cubix",
@@ -694,10 +212,8 @@ local function loadMain()
 		},
 	})
 
-	-- [Cubix fix] Some mobile executors drop the thread identity after game code
-	-- runs, which makes Rayfield fail with "lacking capability Plugin".
-	-- Re-assert identity before every UI creation call, and fall back to a
-	-- label without an icon if the icon lookup is what fails.
+	-- Keep UI creation compatible without forcing an executor thread identity.
+	-- Fall back to a label without an icon if the icon lookup fails.
 	restoreIdentity()
 
 	local rawCreateTab = Window.CreateTab
@@ -1926,6 +1442,14 @@ local function loadMain()
 			source = autoPasteSource,
 			pasteMode = autoPasteMode,
 			autoPasteKaliremEnabled = kaliremAP.enabled == true,
+			autoSelectedHouseIds = (function()
+				local ids = {}
+				for id in pairs(kaliremAP.autoSelected) do
+					table.insert(ids, tostring(id))
+				end
+				table.sort(ids)
+				return ids
+			end)(),
 			queueCopies = autoPasteQueueCopies,
 			pastebinValue = autoPastePastebinValue,
 			targetHouseIds = targetIds,
@@ -1986,10 +1510,9 @@ local function loadMain()
 		autoPasteSource = config.source == "filequeue" and "filequeue" or "loaded"
 		autoPasteMode = config.pasteMode == "slow" and "slow" or "fast"
 		kaliremAP.enabled = config.autoPasteKaliremEnabled == true
-		if kaliremAP.toggle then
-			kaliremAP.changing = true
-			pcall(function() kaliremAP.toggle:Set(kaliremAP.enabled) end)
-			kaliremAP.changing = false
+		table.clear(kaliremAP.autoSelected)
+		for _, id in ipairs(config.autoSelectedHouseIds or {}) do
+			kaliremAP.autoSelected[tostring(id)] = true
 		end
 		autoPasteQueueCopies = math.clamp(math.floor(tonumber(config.queueCopies) or 1), 1, 50)
 		autoPastePastebinValue = tostring(config.pastebinValue or "")
@@ -2377,6 +1900,11 @@ local function loadMain()
 			kaliremAP.refreshDropdown()
 		end
 
+		-- Persist automatically discovered targets as well as their IDs.
+		if changed and autoPasteConfigReady then
+			autoSaveAutoPasteConfig()
+		end
+
 		return added, available, changed
 	end
 
@@ -2400,7 +1928,12 @@ local function loadMain()
 	function kaliremAP.setToggle(value, silent)
 		value = value == true
 		if kaliremAP.enabled == value and not kaliremAP.changing then
-			if value then kaliremAP.selectAvailable() end
+			if value then
+				kaliremAP.selectAvailable()
+			end
+			if autoPasteConfigReady then
+				autoSaveAutoPasteConfig()
+			end
 			return
 		end
 
@@ -5533,20 +5066,6 @@ local function loadMain()
 		refreshPlayers()
 	end)
 
-	initializeHouseTradeQueue({
-		Window = Window, Rayfield = Rayfield, Players = Players, Router = Router, ClientData = ClientData,
-		getPlayers = getPlayers, ownedHouseList = ownedHouseList, ownedHouseMap = ownedHouseMap,
-		refreshOwnedHouses = refreshOwnedHouses, getOwnedHouseById = getOwnedHouseById,
-		waitUntilHouseGone = waitUntilHouseGone,
-		tradingRunning = function() return tradingRunning end,
-		autoPasteRunning = function() return autoPasteRunning end,
-		autoTradeLoopRunning = function() return autoTradeLoopRunning end,
-		getSelectedPlayer = function() return selectedPlayer end,
-		setSelectedPlayer = function(value) selectedPlayer = value end,
-		getAutoTradeEnabled = function() return autoTradeEnabled end,
-		setAutoTradeEnabled = function(value) autoTradeEnabled = value end,
-		resetActiveTrade = function() activeAcceptedTradePlayer = nil; activeAcceptedTradeAt += 1 end,
-	})
 	local PastebinTab = Window:CreateTab("Pastebin", "clipboard")
 	local userPastebinDevKey = ""
 	local userPastebinUsername = ""
@@ -6281,6 +5800,21 @@ local function loadMain()
 			warn("[Cubix AutoSave] " .. tostring(loadInfo))
 		end
 		autoPasteConfigReady = true
+
+		-- Restore the saved toggle visually without re-entering its callback.
+		if kaliremAP.toggle then
+			kaliremAP.changing = true
+			pcall(function()
+				kaliremAP.toggle:Set(kaliremAP.enabled)
+			end)
+			kaliremAP.changing = false
+		end
+
+		-- Re-discover currently available Kalirem houses when the saved toggle was on.
+		if kaliremAP.enabled then
+			kaliremAP.selectAvailable(true)
+		end
+
 		autoSaveAutoPasteConfig()
 
 		task.spawn(function()
@@ -6301,11 +5835,3 @@ local function loadMain()
 	initializeTeleportAndStartup()
 end
 
-local startupOk, startupErr = xpcall(loadMain, function(err)
-	local trace = (debug and type(debug.traceback) == "function") and debug.traceback(tostring(err), 2) or tostring(err)
-	warn("[Cubix Mobile Startup Error] " .. trace)
-	return trace
-end)
-if not startupOk then
-	warn("[Cubix] Startup failed. See the error printed above: " .. tostring(startupErr))
-end
