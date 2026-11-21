@@ -174,7 +174,8 @@ local function loadMain()
 		DisableBuildWarnings = true,
 		ConfigurationSaving = {
 			Enabled = type(writefile) == "function" and type(readfile) == "function" and type(isfolder) == "function",
-			FileName = "CubixAutoPasteV3",
+			FolderName = "Cubix",
+			FileName = "HouseCloner",
 		},
 		Discord = {
 			Enabled = false,
@@ -207,6 +208,8 @@ local function loadMain()
 		local rawCreateDropdown = tab.CreateDropdown
 		tab.CreateDropdown = function(tabSelf, ...)
 			restoreIdentity()
+			local dropdownSettings = (...)
+			local isMulti = type(dropdownSettings) == "table" and dropdownSettings.MultipleOptions == true
 			local dropdown = rawCreateDropdown(tabSelf, ...)
 			if type(dropdown) == "table" then
 				for _, method in ipairs({ "Refresh", "Set" }) do
@@ -214,6 +217,12 @@ local function loadMain()
 					if type(rawMethod) == "function" then
 						dropdown[method] = function(self, ...)
 							restoreIdentity()
+							if method == "Set" and not isMulti then
+								-- Rayfield calls Set({}) on load when nothing was saved; that would crash the label
+								local value = (...)
+								local first = type(value) == "table" and value[1] or value
+								if first == nil or first == "" then return true end
+							end
 							local ok, err = pcall(rawMethod, self, ...)
 							if not ok then
 								warn("[Cubix] Dropdown:" .. method .. " failed: " .. tostring(err))
@@ -586,9 +595,8 @@ local function loadMain()
 	local houseFSPath = "HouseFS"
 	local houseSettingsPath = houseFSPath .. "/settings"
 	local houseFilesPath = houseFSPath .. "/Houses"
-	local autoPasteConfigPath = houseSettingsPath .. "/autopaste.json"
 
-	local queueDataFolder = houseSettingsPath .. "/queue_data"
+	-- Internal state files (not settings). Settings are saved by Rayfield's config system.
 	local pasteHistoryPath = houseSettingsPath .. "/paste_history.json"
 	local freshPurchasesPath = houseSettingsPath .. "/fresh_purchases.json"
 	local freshPurchases = {}
@@ -644,13 +652,6 @@ local function loadMain()
 		for _ in pairs((houseData and houseData.furniture) or {}) do n += 1 end
 		return n
 	end
-	local function queueDataPath(id)
-		return queueDataFolder .. "/" .. tostring(id) .. ".json"
-	end
-	local function ensureQueueEntryId(entry)
-		if not entry.queueId then entry.queueId = HttpService:GenerateGUID(false) end
-		return entry.queueId
-	end
 
 	pcall(function()
 		if not isfolder(houseFSPath) then
@@ -664,7 +665,6 @@ local function loadMain()
 		if not isfolder(houseFilesPath) then
 			makefolder(houseFilesPath)
 		end
-		if not isfolder(queueDataFolder) then makefolder(queueDataFolder) end
 	end)
 
 	local function deserializeFileValue(value, context)
@@ -1360,184 +1360,99 @@ local function loadMain()
 		return value
 	end
 
+	---------------------------------------------------------------------
+	-- Rayfield config integration
+	-- Rayfield saves every element that has a Flag. The queue is saved as
+	-- a small JSON list of source names in a flagged Input, and the house
+	-- data is re-read from HouseFS/Houses or Pastebin when the config loads.
+	---------------------------------------------------------------------
+	-- Hidden Rayfield flag (no UI element) that carries the queue list in the config file.
+	local queueFlag = { Type = "Input", CurrentValue = "" }
+	local queueSyncing = false
+	local queueRestoring = false
+	local lastQueueJson = nil
+
 	saveAutoPasteConfig = function()
-		local folderOk, folderErr = pcall(function()
-			if not isfolder(houseFSPath) then makefolder(houseFSPath) end
-			if not isfolder(houseSettingsPath) then makefolder(houseSettingsPath) end
-		end)
-		if not folderOk then
-			autoPasteSaveState.lastError = "Could not create settings folder: " .. tostring(folderErr)
-			return false, autoPasteSaveState.lastError
-		end
+		if queueRestoring then return false, "Queue is still restoring" end
+		if type(Rayfield.Flags) ~= "table" then return false, "Rayfield flags unavailable" end
 
-		local targetIds = {}
-		local targetIdSet = {}
-		for houseId in pairs(autoPasteSelections) do
-			local id = tostring(houseId)
-			if not targetIdSet[id] then
-				targetIdSet[id] = true
-				table.insert(targetIds, id)
-			end
-		end
-		for savedId in pairs(pendingAutoPasteTargetIds) do
-			local id = tostring(savedId)
-			if not targetIdSet[id] then
-				targetIdSet[id] = true
-				table.insert(targetIds, id)
-			end
-		end
-
-		local slimQueue = {}
-		local sourceIds = {}
+		local list = {}
 		for _, entry in ipairs(fileQueue) do
-			local id = ensureQueueEntryId(entry)
-			local sourceId = sourceIds[entry.houseData] or entry.dataId
-			if not sourceId then
-				sourceId = id
-				sourceIds[entry.houseData] = sourceId
-			end
-			entry.dataId = sourceId
-			local dataPath = queueDataPath(sourceId)
-			if not isfile(dataPath) then
-				local serialized = serializeAutoPasteValue(entry.houseData)
-				local ok, err = safeWriteJSON(dataPath, serialized)
-				if not ok then return false, "Could not save queue data: " .. tostring(err) end
-			end
-			table.insert(slimQueue, {
-				queueId = id,
-				dataId = sourceId,
-				filename = entry.filename,
-				sourceName = entry.sourceName
-			})
+			table.insert(list, { filename = entry.filename, sourceName = entry.sourceName })
 		end
-		local config = {
-			version = 4,
-			source = autoPasteSource,
-			pasteMode = autoPasteMode,
-			autoPasteKaliremEnabled = false,
-			queueCopies = autoPasteQueueCopies,
-			pastebinValue = autoPastePastebinValue,
-			targetHouseIds = targetIds,
-			queue = slimQueue,
-			autoAcceptPlayer = selectedPlayer,
-			autoAcceptEnabled = autoTradeEnabled,
-			autoBuyQueuedHouses = false,
-		}
+		local ok, encoded = pcall(function() return HttpService:JSONEncode(list) end)
+		if not ok then return false, tostring(encoded) end
+		if encoded == lastQueueJson then return true, #fileQueue end
 
-		local ok, encoded = pcall(function() return HttpService:JSONEncode(config) end)
-		if not ok then
-			autoPasteSaveState.lastError = "Could not encode queue config: " .. tostring(encoded)
-			return false, autoPasteSaveState.lastError
-		end
+		queueFlag.CurrentValue = encoded
+		local setOk, setErr = pcall(function() Rayfield:SaveConfiguration() end)
+		if not setOk then return false, tostring(setErr) end
 
-		local wrote, err = pcall(function() writefile(autoPasteConfigPath, encoded) end)
-		if not wrote then
-			autoPasteSaveState.lastError = "Could not save config: " .. tostring(err)
-			return false, autoPasteSaveState.lastError
-		end
-
-		autoPasteSaveState.lastError = nil
-		autoPasteSaveState.dirty = false
-		return true, #fileQueue, #targetIds
+		lastQueueJson = encoded
+		return true, #fileQueue
 	end
 
-	local function loadAutoPasteConfig()
-		if not isfile(autoPasteConfigPath) then
-			return false, "No saved Auto Paste config found"
-		end
+	local function restoreQueueFromSaved(json)
+		if queueRestoring or type(json) ~= "string" or json == "" then return end
+		local ok, list = pcall(function() return HttpService:JSONDecode(json) end)
+		if not ok or type(list) ~= "table" then return end
 
-		local readOk, content = pcall(function() return readfile(autoPasteConfigPath) end)
-		if not readOk then return false, "Could not read config: " .. tostring(content) end
-		local decodeOk, config = pcall(function() return HttpService:JSONDecode(content) end)
-		if not decodeOk or type(config) ~= "table" then return false, "Saved config is invalid" end
-
-		table.clear(fileQueue)
-		for _, entry in ipairs(config.queue or {}) do
-			if type(entry) == "table" then
-				local houseData = entry.houseData
-				if not houseData and entry.dataId then
-					houseData = safeReadJSON(queueDataPath(entry.dataId))
-				end
-				if type(houseData) == "table" then
-					table.insert(fileQueue, {
-						queueId = entry.queueId,
-						dataId = entry.dataId,
-						filename = tostring(entry.filename or entry.sourceName or "Queued House"),
-						sourceName = tostring(entry.sourceName or entry.filename or "Queued House"),
-						houseData = deserializeFileValue(houseData),
-					})
-				else
-					warn("[Cubix] Queue source data is missing: " .. tostring(entry.filename))
+		queueRestoring = true
+		task.spawn(function()
+			local cache = {}
+			table.clear(fileQueue)
+			for _, e in ipairs(list) do
+				if type(e) == "table" and e.sourceName then
+					local src = tostring(e.sourceName)
+					if cache[src] == nil then
+						local pasteId = src:match("^Pastebin_(.+)$")
+						local data
+						if pasteId then
+							data = loadHouseDataFromPastebin(pasteId)
+						else
+							data = loadHouseDataFromFile(src)
+						end
+						cache[src] = data or false
+					end
+					if cache[src] then
+						table.insert(fileQueue, {
+							filename = tostring(e.filename or src),
+							sourceName = src,
+							houseData = cache[src],
+						})
+					else
+						warn("[Cubix] Could not restore queue item: " .. src)
+					end
 				end
 			end
-		end
+			lastQueueJson = json
+			queueRestoring = false
+			rebuildQueueLabel()
+			setAPFileInfo()
+		end)
+	end
 
-		autoPasteSource = config.source == "filequeue" and "filequeue" or "loaded"
-		autoPasteMode = config.pasteMode == "slow" and "slow" or "fast"
-		kaliremAP.enabled = false
-		autoPasteQueueCopies = math.clamp(math.floor(tonumber(config.queueCopies) or 1), 1, 50)
-		autoPastePastebinValue = tostring(config.pastebinValue or "")
-		selectedPlayer = type(config.autoAcceptPlayer) == "string" and config.autoAcceptPlayer or nil
-		autoTradeEnabled = config.autoAcceptEnabled == true
-		autoBuyQueuedEnabled = false
-
-		table.clear(autoPasteSelections)
-		table.clear(pendingAutoPasteTargetIds)
-		for _, savedId in ipairs(config.targetHouseIds or {}) do
-			pendingAutoPasteTargetIds[tostring(savedId)] = true
-		end
-		restorePendingAutoPasteTargets(false)
-
-		local missingTargets = 0
-		for _ in pairs(pendingAutoPasteTargetIds) do
-			missingTargets += 1
-		end
-
-		setAutoPasteSource(autoPasteSource)
-		if autoPasteDropdown then
-			autoPasteApplyingSavedTargets = true
-			pcall(function()
-				local selected = getAutoPasteTargetNames()
-				autoPasteDropdown:Refresh(ownedHouseList, true)
-				autoPasteDropdown:Set(selected)
-			end)
-			autoPasteApplyingSavedTargets = false
-		end
-		autoPasteApplyingSavedTargets = true
-		if PlayerDropdown then
-			pcall(function()
-				PlayerDropdown:Refresh(getPlayers())
-				PlayerDropdown:Set(selectedPlayer or "None")
-			end)
-		end
-		if autoAcceptToggle then
-			pcall(function() autoAcceptToggle:Set(autoTradeEnabled) end)
-		end
-		autoPasteApplyingSavedTargets = false
-		if autoBuyQueuedToggle then
-			pcall(function() autoBuyQueuedToggle:Set(autoBuyQueuedEnabled) end)
-		end
-		rebuildQueueLabel()
-		setAPFileInfo()
-		return true, #fileQueue, missingTargets
+	-- Rayfield calls :Set(value) on every flag during LoadConfiguration.
+	function queueFlag:Set(value)
+		self.CurrentValue = type(value) == "string" and value or ""
+		if queueSyncing or autoPasteConfigReady then return end
+		restoreQueueFromSaved(self.CurrentValue)
+	end
+	if type(Rayfield.Flags) == "table" then
+		Rayfield.Flags["AutoPasteQueueData"] = queueFlag
 	end
 
 	local function autoSaveAutoPasteConfig()
-		autoPasteSaveState.dirty = true
-		if not autoPasteConfigReady then return end
+		if not autoPasteConfigReady or queueRestoring then return end
 		if autoPasteSaveState.pending then return end
-
 		autoPasteSaveState.pending = true
 		task.delay(0.05, function()
 			autoPasteSaveState.pending = false
-			if not autoPasteConfigReady or not autoPasteSaveState.dirty then return end
-
-			local callOk, savedOk, saveErr = pcall(saveAutoPasteConfig)
-			if not callOk then
-				autoPasteSaveState.lastError = tostring(savedOk)
-				warn("[Cubix AutoSave] " .. autoPasteSaveState.lastError)
-			elseif not savedOk then
-				warn("[Cubix AutoSave] " .. tostring(saveErr))
+			local ok, saved, err = pcall(saveAutoPasteConfig)
+			if not ok then
+				warn("[Cubix Save] " .. tostring(saved))
+			elseif not saved then
+				warn("[Cubix Save] " .. tostring(err))
 			end
 		end)
 	end
@@ -1607,10 +1522,13 @@ local function loadMain()
 	})
 
 	AutoPasteTab:CreateSection("File Queue")
+
 	AutoPasteTab:CreateInput({
 		Name = "Copies To Queue",
 		PlaceholderText = "1",
 		RemoveTextAfterFocusLost = false,
+		CurrentValue = "1",
+		Flag = "AutoPasteQueueCopies",
 		Callback = function(value)
 			local n = tonumber(value)
 			if n and n > 0 then
@@ -1728,6 +1646,8 @@ local function loadMain()
 		Name = "Pastebin Link / ID",
 		PlaceholderText = "https://pastebin.com/xxxxxx or xxxxxx",
 		RemoveTextAfterFocusLost = false,
+		CurrentValue = "",
+		Flag = "AutoPastePastebinLink",
 		Callback = function(value)
 			autoPastePastebinValue = tostring(value or "")
 			autoSaveAutoPasteConfig()
@@ -2113,10 +2033,13 @@ local function loadMain()
 				table.insert(selectedNames, name)
 			end
 			table.sort(selectedNames)
+			-- Don't let our own refresh trigger the selection callback (it would re-save mid-update)
+			autoPasteApplyingSavedTargets = true
 			pcall(function()
 				autoPasteDropdown:Refresh(ownedHouseList, true)
 				autoPasteDropdown:Set(selectedNames)
 			end)
+			autoPasteApplyingSavedTargets = false
 		end
 		autoSaveAutoPasteConfig()
 	end
@@ -2506,6 +2429,14 @@ local function loadMain()
 					Title = "Auto Paste",
 					Content = "Script not fully loaded yet.\nPlease wait a moment and try again.",
 					Duration = 5,
+				})
+			end
+
+			if queueRestoring then
+				return Rayfield:Notify({
+					Title = "Auto Paste",
+					Content = "Saved queue is still restoring.\nPlease wait a moment and try again.",
+					Duration = 4,
 				})
 			end
 
@@ -3066,171 +2997,6 @@ local function loadMain()
 	local tradeSelections = {}
 	local lastTradeCount = -1
 
-	do
-		-- Only disables NormalDialog and Backing.
-		local playerGui = plr:WaitForChild("PlayerGui")
-		local active = false
-		local popupConnections = {}
-		local trackedTargets = {}
-		local updating = false
-
-		local targetNames = { "NormalDialog", "Backing" }
-
-		local function disconnectConnection(connection)
-			if connection then
-				pcall(function()
-					connection:Disconnect()
-				end)
-			end
-		end
-
-		local function restoreTargets()
-			for instance, state in pairs(trackedTargets) do
-				disconnectConnection(state.connection)
-
-				if instance and instance.Parent and state.originalVisible ~= nil then
-					pcall(function()
-						instance.Visible = state.originalVisible
-					end)
-				end
-
-				trackedTargets[instance] = nil
-			end
-		end
-
-		local function disconnectPopupConnections()
-			for _, connection in ipairs(popupConnections) do
-				disconnectConnection(connection)
-			end
-			table.clear(popupConnections)
-		end
-
-		local function getDialogTargets()
-			local dialogApp = playerGui:FindFirstChild("DialogApp")
-			local dialog = dialogApp and dialogApp:FindFirstChild("Dialog")
-
-			if not dialog then
-				return {}
-			end
-
-			local targets = {}
-
-			for _, name in ipairs(targetNames) do
-				local target = dialog:FindFirstChild(name)
-
-				if target and target:IsA("GuiObject") then
-					targets[name] = target
-				end
-			end
-
-			return targets
-		end
-
-		local function scanAndHideTargets()
-			if not active then return end
-
-			local targets = getDialogTargets()
-
-			for _, name in ipairs(targetNames) do
-				local target = targets[name]
-
-				if target and not trackedTargets[target] then
-					local state = {
-						originalVisible = target.Visible,
-						connection = nil,
-					}
-
-					trackedTargets[target] = state
-
-					state.connection = target:GetPropertyChangedSignal("Visible"):Connect(function()
-						if active and not updating and target.Visible then
-							updating = true
-							pcall(function()
-								target.Visible = false
-							end)
-							updating = false
-						end
-					end)
-				end
-
-				if target and target.Visible then
-					updating = true
-					pcall(function()
-						target.Visible = false
-					end)
-					updating = false
-				end
-			end
-		end
-
-		local function setPopupDisabled(value)
-			active = value == true
-			disconnectPopupConnections()
-
-			if not active then
-				restoreTargets()
-				return
-			end
-
-			table.insert(popupConnections, playerGui.DescendantAdded:Connect(function(obj)
-				if obj.Name == "DialogApp"
-					or obj.Name == "Dialog"
-					or obj.Name == "NormalDialog"
-					or obj.Name == "Backing" then
-					task.defer(scanAndHideTargets)
-				end
-			end))
-
-			scanAndHideTargets()
-		end
-
-		local env = (getgenv and getgenv()) or _G
-
-		if type(env.__CubixStopTradePopupHiding) == "function" then
-			pcall(env.__CubixStopTradePopupHiding)
-		end
-
-		env.__CubixStopTradePopupHiding = function()
-			env.__CubixPopupStartupToken = (env.__CubixPopupStartupToken or 0) + 1
-			setPopupDisabled(false)
-		end
-
-		TradeTab:CreateToggle({
-			Name = "Disable Trade Popups",
-			CurrentValue = false,
-			Flag = "CubixDisableTradePopupsDialogOnlyV5",
-			Callback = setPopupDisabled,
-		})
-
-		-- Wait for the UI without hiding the parent DialogApp.
-		env.__CubixPopupStartupToken = (env.__CubixPopupStartupToken or 0) + 1
-		local myToken = env.__CubixPopupStartupToken
-
-		task.spawn(function()
-			local character = plr.Character or plr.CharacterAdded:Wait()
-
-			if not character:WaitForChild("Humanoid", 30)
-				or not character:WaitForChild("HumanoidRootPart", 30) then
-				warn("[Cubix Popup] Character not ready")
-				return
-			end
-
-			local dialogApp = playerGui:WaitForChild("DialogApp", 40)
-			local dialog = dialogApp and dialogApp:WaitForChild("Dialog", 30)
-
-			if not dialog then
-				warn("[Cubix Popup] Dialog path not ready")
-				return
-			end
-
-			task.wait(2)
-
-			if env.__CubixPopupStartupToken ~= myToken then return end
-
-			print("[Cubix Popup] Enabled")
-		end)
-	end
-
 	tradeDropdown = TradeTab:CreateDropdown({
 		Name = "Select Houses To Trade",
 		Options = ownedHouseList,
@@ -3672,6 +3438,8 @@ local function loadMain()
 		Name = "Batch Size (items per batch)",
 		PlaceholderText = "10",
 		RemoveTextAfterFocusLost = false,
+		CurrentValue = "10",
+		Flag = "SlowBatchSize",
 		Callback = function(value)
 			batch_size = math.clamp(math.floor(tonumber(value) or 10), 1, 100)
 		end,
@@ -3681,6 +3449,8 @@ local function loadMain()
 		Name = "Delay (seconds between batches)",
 		PlaceholderText = "1",
 		RemoveTextAfterFocusLost = false,
+		CurrentValue = "1",
+		Flag = "SlowDelaySeconds",
 		Callback = function(value)
 			delay_seconds = math.clamp(tonumber(value) or 1, 0.05, 10)
 		end,
@@ -4820,12 +4590,12 @@ local function loadMain()
 		return t
 	end
 
+	-- No Flag here: the "Type Player Name" input below stores the name via Rayfield config.
 	PlayerDropdown = Tab:CreateDropdown({
 		Name = "Select Player",
 		Options = getPlayers(),
 		CurrentOption = "None",
 		MultipleOptions = false,
-		Flag = "AutoAcceptPlayer",
 		Callback = function(option)
 			if autoPasteApplyingSavedTargets then return end
 			local value = (typeof(option) == "table") and option[1] or option
@@ -4852,6 +4622,8 @@ local function loadMain()
 		Name = "Type Player Name",
 		PlaceholderText = "Enter username...",
 		RemoveTextAfterFocusLost = false,
+		CurrentValue = "",
+		Flag = "AutoAcceptPlayerName",
 		Callback = function(text)
 			if text ~= "" then
 				selectedPlayer = text
@@ -4859,7 +4631,9 @@ local function loadMain()
 				Rayfield:Notify({ Title = "Player Set", Content = "Now accepting: " .. text, Duration = 3 })
 			else
 				selectedPlayer = nil
-				PlayerDropdown:Set("None")
+				autoPasteApplyingSavedTargets = true
+				pcall(function() PlayerDropdown:Set("None") end)
+				autoPasteApplyingSavedTargets = false
 				autoSaveAutoPasteConfig()
 			end
 		end,
@@ -4927,28 +4701,45 @@ local function loadMain()
 		end)
 	end
 
+	local autoDeclineOthers = false
+
+	local function declineTradeRequest(player)
+		pcall(function()
+			local remote = router.get("TradeAPI/AcceptOrDeclineTradeRequest")
+			if not remote then return end
+			pcall(function() remote:FireServer(player, false) end)
+			pcall(function() remote:InvokeServer(player, false) end)
+		end)
+	end
+
 	TradeRequestEvent.OnClientEvent:Connect(function(...)
-		if not autoTradeEnabled then return end
-
 		local args = { ... }
-		local player = nil
-		local selected = selectedPlayer and resolvePlayer(selectedPlayer) or nil
+		local hasSelected = selectedPlayer ~= nil and selectedPlayer ~= ""
+		local selected = hasSelected and resolvePlayer(selectedPlayer) or nil
 
+		-- Find who sent the request, and whether it is the selected player
+		local requester = nil
+		local matchedSelected = nil
 		for _, arg in ipairs(args) do
 			local candidate = resolvePlayer(arg)
 			if candidate and candidate ~= Players.LocalPlayer then
-				if selectedPlayer and selectedPlayer ~= "" then
-					if selected and candidate.UserId == selected.UserId then
-						player = candidate
-						break
-					end
-				else
-					player = candidate
+				requester = requester or candidate
+				if selected and candidate.UserId == selected.UserId then
+					matchedSelected = candidate
 					break
 				end
 			end
 		end
 
+		-- Auto decline anyone who is not the selected player
+		if autoDeclineOthers and hasSelected and requester and not matchedSelected then
+			declineTradeRequest(requester)
+			return
+		end
+
+		if not autoTradeEnabled then return end
+
+		local player = hasSelected and matchedSelected or requester
 		if not player then return end
 
 		activeAcceptedTradePlayer = player.Name
@@ -4981,8 +4772,8 @@ local function loadMain()
 	autoAcceptToggle = Tab:CreateToggle({
 		Name = "Auto Accept Player",
 		CurrentValue = false,
+		Flag = "AutoAcceptPlayerToggle",
 		Callback = function(val)
-			if autoPasteApplyingSavedTargets then return end
 			autoTradeEnabled = val
 			if not val then
 				activeAcceptedTradePlayer = nil
@@ -4992,6 +4783,22 @@ local function loadMain()
 			Rayfield:Notify({
 				Title = "Auto Trade",
 				Content = val and ("Enabled for: " .. (selectedPlayer or "Any Player")) or "Disabled",
+				Duration = 3,
+			})
+		end,
+	})
+
+	Tab:CreateToggle({
+		Name = "Auto Decline Other Players",
+		CurrentValue = false,
+		Flag = "AutoDeclineOthers",
+		Callback = function(val)
+			autoDeclineOthers = val == true
+			Rayfield:Notify({
+				Title = "Auto Trade",
+				Content = autoDeclineOthers
+					and "Trade requests from anyone except the selected player will be declined."
+					or "Auto decline disabled",
 				Duration = 3,
 			})
 		end,
@@ -5024,6 +4831,7 @@ local function loadMain()
 	)
 	PastebinTab:CreateDivider()
 
+	-- No Flags on these three on purpose: Rayfield saves config files in plain text.
 	PastebinTab:CreateInput({
 		Name = "Pastebin Dev API Key (Required)",
 		PlaceholderText = "Paste ONLY the API key (not a link)",
@@ -5739,15 +5547,26 @@ local function loadMain()
 		freshPurchases = safeReadJSON(freshPurchasesPath) or {}
 		pasteCheckpoint = safeReadJSON(pasteCheckpointPath)
 		if pasteCheckpoint and pasteCheckpoint.state == "idle" then pasteCheckpoint = nil end
-		refreshOwnedHouses()
-		local loadCallOk, loadedOk, loadInfo = pcall(loadAutoPasteConfig)
-		if not loadCallOk then
-			warn("[Cubix AutoSave] Failed to load Auto Paste config: " .. tostring(loadedOk))
-		elseif loadedOk == false and loadInfo ~= "No saved Auto Paste config found" then
-			warn("[Cubix AutoSave] " .. tostring(loadInfo))
-		end
-		autoPasteConfigReady = true
-		autoSaveAutoPasteConfig()
+
+		-- Load all saved settings through Rayfield's official config system.
+		task.spawn(function()
+			-- Wait for the house list so saved target houses can be matched by name
+			local deadline = tick() + 8
+			while tick() < deadline do
+				local ok, m = pcall(function() return ClientData.get("house_manager") end)
+				if ok and type(m) == "table" and next(m) then break end
+				task.wait(0.25)
+			end
+			refreshOwnedHouses()
+
+			local ok, err = pcall(function() Rayfield:LoadConfiguration() end)
+			if not ok then warn("[Cubix] LoadConfiguration failed: " .. tostring(err)) end
+
+			refreshPlayers()
+			rebuildQueueLabel()
+			setAPFileInfo()
+			autoPasteConfigReady = true -- from here on, changes are saved
+		end)
 
 		task.spawn(function()
 			local deadline = tick() + 10
