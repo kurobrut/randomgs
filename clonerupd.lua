@@ -267,135 +267,140 @@ local function loadMain()
 	local BuyerTab = Window:CreateTab("House Buyer", "shopping-bag")
 	local TradeTab = Window:CreateTab("Trading", "repeat")
 
-	Manager:CreateSection("Scan Information")
-	local furniture_label = Manager:CreateLabel("House Furniture: 0 ($0)", "armchair")
-	local textures_label = Manager:CreateLabel("House Textures: 0 ($0)", "grid-2x2")
-	local ambiance_label = Manager:CreateLabel("House Ambiance: No", "sun")
-	local type_label = Manager:CreateLabel("House Type: -", "home")
+	-- Shared UI helpers are forward-declared; their private locals live inside do/end
+	-- so loadMain stays under Lua's 200-local limit.
+	local setscaninfo, updatestatus, updateprog, updateitem
+	do
+		Manager:CreateSection("Scan Information")
+		local furniture_label = Manager:CreateLabel("House Furniture: 0 ($0)", "armchair")
+		local textures_label = Manager:CreateLabel("House Textures: 0 ($0)", "grid-2x2")
+		local ambiance_label = Manager:CreateLabel("House Ambiance: No", "sun")
+		local type_label = Manager:CreateLabel("House Type: -", "home")
 
-	local scanInfoGui
-	local scanInfoFrame
-	local scanInfoLabels = {}
-	local scanInfoVisible = false
-	local scanInfoValues = { 0, 0, 0, 0, "No", "-" }
+		local scanInfoGui
+		local scanInfoFrame
+		local scanInfoLabels = {}
+		local scanInfoVisible = false
+		local scanInfoValues = { 0, 0, 0, 0, "No", "-" }
 
-	local function getScanInfoParent()
-		return plr:WaitForChild("PlayerGui")
-	end
-
-	local function createScanInfoGui()
-		if scanInfoGui then return end
-
-		scanInfoGui = Instance.new("ScreenGui")
-		scanInfoGui.Name = "CubixScanInformation"
-		scanInfoGui.ResetOnSpawn = false
-		scanInfoGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-		scanInfoGui.Enabled = scanInfoVisible
-		scanInfoGui.Parent = getScanInfoParent()
-
-		scanInfoFrame = Instance.new("Frame")
-		scanInfoFrame.Name = "ScanInformation"
-		scanInfoFrame.Position = UDim2.new(0, 20, 0, 100)
-		scanInfoFrame.Size = UDim2.new(0, 260, 0, 150)
-		scanInfoFrame.BackgroundColor3 = Color3.fromRGB(28, 28, 38)
-		scanInfoFrame.BackgroundTransparency = 0.1
-		scanInfoFrame.BorderSizePixel = 0
-		scanInfoFrame.Parent = scanInfoGui
-
-		local corner = Instance.new("UICorner")
-		corner.CornerRadius = UDim.new(0, 8)
-		corner.Parent = scanInfoFrame
-
-		local title = Instance.new("TextLabel")
-		title.Name = "Title"
-		title.Size = UDim2.new(1, -20, 0, 28)
-		title.Position = UDim2.new(0, 10, 0, 8)
-		title.BackgroundTransparency = 1
-		title.Font = Enum.Font.GothamBold
-		title.Text = "House Scan Information"
-		title.TextColor3 = Color3.fromRGB(255, 255, 255)
-		title.TextSize = 16
-		title.TextXAlignment = Enum.TextXAlignment.Left
-		title.Parent = scanInfoFrame
-
-		local entries = {
-			{ name = "Furniture",  y = 40 },
-			{ name = "Textures",   y = 62 },
-			{ name = "Ambiance",   y = 84 },
-			{ name = "House Type", y = 106 },
-		}
-		for _, entry in ipairs(entries) do
-			local label = Instance.new("TextLabel")
-			label.Name = entry.name:gsub("%s", "")
-			label.Size = UDim2.new(1, -20, 0, 20)
-			label.Position = UDim2.new(0, 10, 0, entry.y)
-			label.BackgroundTransparency = 1
-			label.Font = Enum.Font.Gotham
-			label.TextColor3 = Color3.fromRGB(225, 225, 235)
-			label.TextSize = 13
-			label.TextXAlignment = Enum.TextXAlignment.Left
-			label.Parent = scanInfoFrame
-			scanInfoLabels[entry.name] = label
+		local function getScanInfoParent()
+			return plr:WaitForChild("PlayerGui")
 		end
-	end
 
-	local function updateScanInfoGui(f_count, f_cost, t_count, t_cost, amb, typ)
-		if not scanInfoGui then return end
-		scanInfoLabels.Furniture.Text = "Furniture: " .. f_count .. " ($" .. f_cost .. ")"
-		scanInfoLabels.Textures.Text = "Textures: " .. t_count .. " ($" .. t_cost .. ")"
-		scanInfoLabels.Ambiance.Text = "Ambiance: " .. amb
-		scanInfoLabels["House Type"].Text = "House Type: " .. typ
-	end
+		local function createScanInfoGui()
+			if scanInfoGui then return end
 
-	Manager:CreateSection("Process Status")
-	local status_label = Manager:CreateLabel("Building Status: Idle", "activity")
-	local prog_label = Manager:CreateLabel("Building Prog: -", "trending-up")
-	local item_label = Manager:CreateLabel("Items: -", "box")
+			scanInfoGui = Instance.new("ScreenGui")
+			scanInfoGui.Name = "CubixScanInformation"
+			scanInfoGui.ResetOnSpawn = false
+			scanInfoGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+			scanInfoGui.Enabled = scanInfoVisible
+			scanInfoGui.Parent = getScanInfoParent()
 
-	local function setscaninfo(f_count, f_cost, t_count, t_cost, amb, typ)
-		scanInfoValues = { f_count, f_cost, t_count, t_cost, amb, typ }
-		updateScanInfoGui(f_count, f_cost, t_count, t_cost, amb, typ)
-		pcall(function()
-			furniture_label:Set("House Furniture: " .. f_count .. " ($" .. f_cost .. ")")
-			textures_label:Set("House Textures: " .. t_count .. " ($" .. t_cost .. ")")
-			ambiance_label:Set("House Ambiance: " .. amb)
-			type_label:Set("House Type: " .. typ)
-		end)
-	end
+			scanInfoFrame = Instance.new("Frame")
+			scanInfoFrame.Name = "ScanInformation"
+			scanInfoFrame.Position = UDim2.new(0, 20, 0, 100)
+			scanInfoFrame.Size = UDim2.new(0, 260, 0, 150)
+			scanInfoFrame.BackgroundColor3 = Color3.fromRGB(28, 28, 38)
+			scanInfoFrame.BackgroundTransparency = 0.1
+			scanInfoFrame.BorderSizePixel = 0
+			scanInfoFrame.Parent = scanInfoGui
 
-	Manager:CreateToggle({
-		Name = "Show Scan Information Overlay",
-		CurrentValue = false,
-		Flag = "ShowScanInformationOverlay",
-		Callback = function(value)
-			scanInfoVisible = value
-			createScanInfoGui()
-			scanInfoGui.Enabled = value
-			if value then
-				updateScanInfoGui(table.unpack(scanInfoValues))
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0, 8)
+			corner.Parent = scanInfoFrame
+
+			local title = Instance.new("TextLabel")
+			title.Name = "Title"
+			title.Size = UDim2.new(1, -20, 0, 28)
+			title.Position = UDim2.new(0, 10, 0, 8)
+			title.BackgroundTransparency = 1
+			title.Font = Enum.Font.GothamBold
+			title.Text = "House Scan Information"
+			title.TextColor3 = Color3.fromRGB(255, 255, 255)
+			title.TextSize = 16
+			title.TextXAlignment = Enum.TextXAlignment.Left
+			title.Parent = scanInfoFrame
+
+			local entries = {
+				{ name = "Furniture",  y = 40 },
+				{ name = "Textures",   y = 62 },
+				{ name = "Ambiance",   y = 84 },
+				{ name = "House Type", y = 106 },
+			}
+			for _, entry in ipairs(entries) do
+				local label = Instance.new("TextLabel")
+				label.Name = entry.name:gsub("%s", "")
+				label.Size = UDim2.new(1, -20, 0, 20)
+				label.Position = UDim2.new(0, 10, 0, entry.y)
+				label.BackgroundTransparency = 1
+				label.Font = Enum.Font.Gotham
+				label.TextColor3 = Color3.fromRGB(225, 225, 235)
+				label.TextSize = 13
+				label.TextXAlignment = Enum.TextXAlignment.Left
+				label.Parent = scanInfoFrame
+				scanInfoLabels[entry.name] = label
 			end
-		end,
-	})
+		end
 
-	local function updatestatus(s)
-		pcall(function()
-			status_label:Set("Building Status: " .. s)
-		end)
-	end
-	local function updateprog(p)
-		pcall(function()
-			prog_label:Set("Building Prog: " .. p)
-		end)
-	end
-	local function updateitem(i)
-		pcall(function()
-			item_label:Set("Items: " .. i)
-		end)
-	end
+		local function updateScanInfoGui(f_count, f_cost, t_count, t_cost, amb, typ)
+			if not scanInfoGui then return end
+			scanInfoLabels.Furniture.Text = "Furniture: " .. f_count .. " ($" .. f_cost .. ")"
+			scanInfoLabels.Textures.Text = "Textures: " .. t_count .. " ($" .. t_cost .. ")"
+			scanInfoLabels.Ambiance.Text = "Ambiance: " .. amb
+			scanInfoLabels["House Type"].Text = "House Type: " .. typ
+		end
 
-	updatestatus("Idle")
-	updateprog("-")
-	updateitem("-")
+		Manager:CreateSection("Process Status")
+		local status_label = Manager:CreateLabel("Building Status: Idle", "activity")
+		local prog_label = Manager:CreateLabel("Building Prog: -", "trending-up")
+		local item_label = Manager:CreateLabel("Items: -", "box")
+
+		function setscaninfo(f_count, f_cost, t_count, t_cost, amb, typ)
+			scanInfoValues = { f_count, f_cost, t_count, t_cost, amb, typ }
+			updateScanInfoGui(f_count, f_cost, t_count, t_cost, amb, typ)
+			pcall(function()
+				furniture_label:Set("House Furniture: " .. f_count .. " ($" .. f_cost .. ")")
+				textures_label:Set("House Textures: " .. t_count .. " ($" .. t_cost .. ")")
+				ambiance_label:Set("House Ambiance: " .. amb)
+				type_label:Set("House Type: " .. typ)
+			end)
+		end
+
+		Manager:CreateToggle({
+			Name = "Show Scan Information Overlay",
+			CurrentValue = false,
+			Flag = "ShowScanInformationOverlay",
+			Callback = function(value)
+				scanInfoVisible = value
+				createScanInfoGui()
+				scanInfoGui.Enabled = value
+				if value then
+					updateScanInfoGui(table.unpack(scanInfoValues))
+				end
+			end,
+		})
+
+		function updatestatus(s)
+			pcall(function()
+				status_label:Set("Building Status: " .. s)
+			end)
+		end
+		function updateprog(p)
+			pcall(function()
+				prog_label:Set("Building Prog: " .. p)
+			end)
+		end
+		function updateitem(i)
+			pcall(function()
+				item_label:Set("Items: " .. i)
+			end)
+		end
+
+		updatestatus("Idle")
+		updateprog("-")
+		updateitem("-")
+	end
 
 	local ownedHouseList = {}
 	local ownedHouseMap = {}
@@ -403,6 +408,7 @@ local function loadMain()
 	local ownedHouseTypeMap = {}
 	local ownedDropdown
 	local tradeDropdown
+	local syncTradeDropdown
 	local autoPasteDropdown
 	local autoPasteSelections = {}
 	local pendingAutoPasteTargetIds = {}
@@ -524,6 +530,7 @@ local function loadMain()
 		end
 		if tradeDropdown then
 			pcall(function() tradeDropdown:Refresh(ownedHouseList, true) end)
+			if syncTradeDropdown then syncTradeDropdown() end
 		end
 		if autoPasteDropdown then
 			autoPasteApplyingSavedTargets = true
@@ -1385,8 +1392,18 @@ local function loadMain()
 		if encoded == lastQueueJson then return true, #fileQueue end
 
 		queueFlag.CurrentValue = encoded
-		local setOk, setErr = pcall(function() Rayfield:SaveConfiguration() end)
-		if not setOk then return false, tostring(setErr) end
+
+		-- Some Rayfield builds don't expose SaveConfiguration. In that case re-Set a flagged
+		-- toggle to its own value: every Rayfield element saves the whole config when Set.
+		local saved = false
+		local fnOk, saveFn = pcall(function() return Rayfield.SaveConfiguration end)
+		if fnOk and type(saveFn) == "function" then
+			saved = pcall(saveFn, Rayfield)
+		end
+		if not saved and Pastetextures and type(Pastetextures.Set) == "function" then
+			saved = pcall(function() Pastetextures:Set(Pastetextures.CurrentValue ~= false) end)
+		end
+		if not saved then return false, "Could not trigger Rayfield save" end
 
 		lastQueueJson = encoded
 		return true, #fileQueue
@@ -2997,6 +3014,8 @@ local function loadMain()
 	local tradeSelections = {}
 	local lastTradeCount = -1
 
+	local tradeApplying = false
+
 	tradeDropdown = TradeTab:CreateDropdown({
 		Name = "Select Houses To Trade",
 		Options = ownedHouseList,
@@ -3004,6 +3023,7 @@ local function loadMain()
 		MultipleOptions = true,
 		Flag = "TradeHouseTargets",
 		Callback = function(opts)
+			if tradeApplying then return end
 			table.clear(tradeSelections)
 			for _, name in ipairs(opts or {}) do
 				local id = ownedHouseMap[name]
@@ -3017,6 +3037,31 @@ local function loadMain()
 			end
 		end,
 	})
+
+	-- Make the dropdown show exactly what is still queued (drops traded / sold / failed houses)
+	syncTradeDropdown = function()
+		if not tradeDropdown then return end
+		local names = {}
+		for id in pairs(tradeSelections) do
+			local label = ownedHouseLabelById[id]
+			if label then
+				tradeSelections[id] = label
+				table.insert(names, label)
+			else
+				tradeSelections[id] = nil
+			end
+		end
+		table.sort(names)
+		lastTradeCount = #names
+		tradeApplying = true
+		pcall(function() tradeDropdown:Set(names) end)
+		tradeApplying = false
+	end
+
+	local function removeTradeSelection(id)
+		tradeSelections[id] = nil
+		syncTradeDropdown()
+	end
 
 	local function processTrade()
 		if tradingRunning then return end
@@ -3067,7 +3112,7 @@ local function loadMain()
 
 				if not spawnSuccess then
 					Rayfield:Notify({ Title = "Trading", Content = "Failed to spawn " .. name .. " ❌; skipped", Duration = 4 })
-					tradeSelections[id] = nil
+					removeTradeSelection(id)
 					task.wait(1)
 					continue
 				end
@@ -3086,7 +3131,7 @@ local function loadMain()
 
 				if not listSuccess then
 					Rayfield:Notify({ Title = "Trading", Content = "Failed to list " .. name .. " ❌; skipped", Duration = 4 })
-					tradeSelections[id] = nil
+					removeTradeSelection(id)
 					task.wait(1)
 					continue
 				end
@@ -3098,10 +3143,10 @@ local function loadMain()
 						Duration = 3
 					})
 
-					tradeSelections[id] = nil
+					removeTradeSelection(id)
 				else
 					Rayfield:Notify({ Title = "Trading", Content = name .. " timeout ❌; removed from queue", Duration = 4 })
-					tradeSelections[id] = nil
+					removeTradeSelection(id)
 				end
 
 				task.wait(1)
@@ -3384,6 +3429,7 @@ local function loadMain()
 					tradeDropdown:Refresh(ownedHouseList, true)
 				end
 			end)
+			syncTradeDropdown()
 			Rayfield:Notify({ Title = "Trading", Content = "Queue cleared & stopped 🛑" })
 		end,
 	})
@@ -4820,6 +4866,8 @@ local function loadMain()
 		refreshPlayers()
 	end)
 
+	-- Wrapped in do/end so its locals don't count toward the 200-local limit of loadMain
+	do
 	local PastebinTab = Window:CreateTab("Pastebin", "clipboard")
 	local userPastebinDevKey = ""
 	local userPastebinUsername = ""
@@ -4958,6 +5006,7 @@ local function loadMain()
 			Rayfield:Notify({ Title = "Success", Content = "House saved to Pastebin\nLink copied to clipboard", Duration = 8 })
 		end,
 	})
+	end
 
 	local function initializeFileManagementTabs()
 		local CreateFileTab = Window:CreateTab("Create File", "folder")
