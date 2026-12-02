@@ -148,6 +148,58 @@ local function ensureTradeLicenseInHotbar()
 	return true, "assigned"
 end
 
+local function ensureTradeLicense()
+	local setId = setthreadidentity or set_thread_identity or setidentity
+		or (syn and syn.set_thread_identity)
+
+	-- TradeLicenseHelper needs game-level identity to load
+	local loadOk, License = pcall(function()
+		if type(setId) == "function" then pcall(setId, 2) end
+		return Fsys("TradeLicenseHelper")
+	end)
+	restoreIdentity()
+
+	if not loadOk or type(License) ~= "table" then
+		warn("[Cubix] Could not load TradeLicenseHelper:", tostring(License))
+		return false, "helper_unavailable"
+	end
+
+	local hasOk, hasLicense = pcall(function()
+		return License.player_has_trade_license(plr)
+	end)
+	if hasOk and hasLicense then
+		print("[Cubix] Trade License already owned; skipping quiz.")
+		return true, "already_owned"
+	end
+
+	local ok, err = pcall(function()
+		Router.get("TradeAPI/BeginQuiz"):FireServer()
+
+		for i = 1, 3 do
+			local quiz
+			local started = tick()
+			repeat
+				task.wait()
+				quiz = ClientData.get("trade_license_quiz_manager")
+			until (quiz and quiz.question_index == i) or tick() - started > 10
+
+			if not (quiz and quiz.question_index == i) then
+				error("Timed out waiting for question " .. i)
+			end
+
+			Router.get("TradeAPI/AnswerQuizQuestion"):FireServer(quiz.quiz[i].answer)
+		end
+	end)
+
+	if not ok then
+		warn("[Cubix] Trade License quiz failed:", tostring(err))
+		return false, tostring(err)
+	end
+
+	print("[Cubix] Trade License quiz completed.")
+	return true, "completed"
+end
+
 local function loadMain()
 	local fetchOk, rayfieldSource = pcall(function()
 		return game:HttpGet("https://sirius.menu/rayfield")
@@ -5627,6 +5679,8 @@ local function loadMain()
 				task.wait(0.25)
 			until tick() >= deadline
 
+			ensureTradeLicense()
+			task.wait(1)
 			ensureTradeLicenseInHotbar()
 		end)
 
