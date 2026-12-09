@@ -693,11 +693,12 @@ local function loadMain()
 		local key = tostring(houseId)
 		return pasteHistory[key] ~= nil and freshPurchases[key] == nil
 	end
-	local function recordPasteSuccess(houseId, houseName, sourceName)
+	local function recordPasteSuccess(houseId, houseName, sourceName, fileName)
 		pasteHistory[tostring(houseId)] = {
 			house_id = tostring(houseId),
 			name = tostring(houseName),
 			source = tostring(sourceName or "Loaded House"),
+			file = tostring(fileName or sourceName or "Loaded House"),
 			timestamp = os.time()
 		}
 		saveHistory()
@@ -1986,22 +1987,41 @@ local function loadMain()
 		Callback = function(value) skipCompletedHouses = value == true end,
 	})
 	AutoPasteTab:CreateSection("Controls")
-	AutoPasteTab:CreateButton({
-		Name = "View Completed House History",
-		Callback = function()
-			local count = 0
-			for id, record in pairs(pasteHistory) do
-				count += 1
-				print("[Cubix History]", id, record.name, record.source, record.timestamp)
-			end
-			Rayfield:Notify({
-				Title = "Completed History",
-				Content = tostring(count) ..
-					" completed house ID(s). Details in console.",
-				Duration = 5
-			})
-		end,
-	})
+	do
+		AutoPasteTab:CreateButton({
+			Name = "Recently Completed Houses",
+			Callback = function()
+				local records = {}
+				for _, record in pairs(pasteHistory) do
+					if type(record) == "table" then table.insert(records, record) end
+				end
+				table.sort(records, function(a, b)
+					return (tonumber(a.timestamp) or 0) > (tonumber(b.timestamp) or 0)
+				end)
+
+				print("[Cubix Recent] ---- Recently Completed Houses (" .. #records .. ") ----")
+				for _, record in ipairs(records) do
+					local fileName = tostring(record.file or record.source or "Unknown"):gsub("%.json$", ""):gsub("%.txt$", ""):gsub("%.lua$", "")
+					print(tostring(record.name or record.house_id) .. " " .. fileName .. " done")
+				end
+				if #records == 0 then
+					print("[Cubix Recent] No completed houses yet.")
+				end
+			end,
+		})
+
+		AutoPasteTab:CreateButton({
+			Name = "Clear Completed Houses",
+			Callback = function()
+				local n = 0
+				for _ in pairs(pasteHistory) do n += 1 end
+				table.clear(pasteHistory)
+				saveHistory()
+				print("[Cubix Recent] Cleared " .. n .. " completed house(s).")
+				Rayfield:Notify({ Title = "Recently Completed", Content = "Cleared " .. n .. " completed house(s).", Duration = 3 })
+			end,
+		})
+	end
 
 	autoPasteStatus = AutoPasteTab:CreateLabel("Status: Idle", "activity")
 	autoPasteProgress = AutoPasteTab:CreateLabel("Progress: -", "trending-up")
@@ -2209,7 +2229,7 @@ local function loadMain()
 			"Preflight passed: " .. count .. " available furniture; skipped " .. skipped .. "; estimated $" .. cost
 	end
 
-	local function pasteIntoHouse(houseId, houseName, houseData, mode, expectedType)
+	local function pasteIntoHouse(houseId, houseName, houseData, mode, expectedType, fileLabel)
 		local mutationStarted = false
 		local safetyStopped = false
 
@@ -2428,7 +2448,8 @@ local function loadMain()
 			exitCurrentHouse()
 			return false
 		end
-		recordPasteSuccess(houseId, houseName, autoPasteSource == "filequeue" and "File Queue" or "Loaded House")
+		recordPasteSuccess(houseId, houseName, autoPasteSource == "filequeue" and "File Queue" or "Loaded House",
+			fileLabel)
 		deselectAutoPasteTarget(houseId)
 		autoSaveAutoPasteConfig()
 
@@ -2576,7 +2597,7 @@ local function loadMain()
 							expectedType = getSavedHouseExactType(savedhouse)
 						end
 						setAPProg(i .. "/" .. total .. " - " .. houseName)
-						if pasteIntoHouse(houseId, houseName, savedhouse, autoPasteMode, expectedType) == true then
+						if pasteIntoHouse(houseId, houseName, savedhouse, autoPasteMode, expectedType, "Loaded House") == true then
 							Rayfield:Notify({ Title = "Auto Paste", Content = houseName .. " done", Duration = 2 })
 						end
 						task.wait(1)
@@ -2610,7 +2631,7 @@ local function loadMain()
 							"/" .. totalFiles .. " - " .. fileEntry.filename .. " -> " .. houseName)
 
 						local pasteResult = pasteIntoHouse(matchedId, houseName, fileEntry.houseData, autoPasteMode,
-							fileType)
+							fileType, fileEntry.filename)
 						if pasteResult == true then
 							progressIndex += 1
 							usedHouseIds[matchedId] = true
@@ -5343,6 +5364,7 @@ local function loadMain()
 			local outputName = ""
 			local busy = false
 			local sourceDropdown
+			local convertSearch = ""
 			local status = ConverterTab:CreateLabel("Put source JSON files in HouseFS/Convert, then refresh the list.",
 				"info")
 
@@ -5358,7 +5380,8 @@ local function loadMain()
 					local options = {}
 					for _, path in ipairs(listfiles(convertPath)) do
 						local name = getBaseFileName(path)
-						if name:lower():sub(-5) == ".json" and isfile(convertPath .. "/" .. name) then
+						if name:lower():sub(-5) == ".json" and isfile(convertPath .. "/" .. name)
+							and (convertSearch == "" or string.find(string.lower(name), string.lower(convertSearch), 1, true)) then
 							table.insert(options, name)
 						end
 					end
@@ -5483,6 +5506,15 @@ local function loadMain()
 					if choice == "Rage" or choice == "TBI" then sourceCloner = choice end
 				end,
 			})
+			ConverterTab:CreateInput({
+				Name = "Search Convert Files",
+				PlaceholderText = "Type to filter files...",
+				RemoveTextAfterFocusLost = false,
+				Callback = function(value)
+					convertSearch = tostring(value or "")
+					refreshSources()
+				end,
+			})
 			sourceDropdown = ConverterTab:CreateDropdown({
 				Name = "File to Convert",
 				Options = {},
@@ -5546,6 +5578,239 @@ local function loadMain()
 					})
 				end
 			})
+
+			-----------------------------------------------------------------
+			-- Export: Cubix file -> Rage / TBI
+			-----------------------------------------------------------------
+			local exportPath = houseFSPath .. "/Export"
+			local exportTarget = "Rage"
+			local exportDropdown
+			local exportBusy = false
+			local exportSearch = ""
+
+			-- Color3 -> {r,g,b}; drops Instances/CFrames etc. (used for ambiance)
+			local function plainColors(value)
+				local t = typeof(value)
+				if t == "Color3" then return { value.R, value.G, value.B } end
+				if t == "table" then
+					local out = {}
+					for k, v in pairs(value) do
+						local nv = plainColors(v)
+						if nv ~= nil then out[type(k) == "number" and k or tostring(k)] = nv end
+					end
+					return out
+				end
+				if t == "CFrame" or t == "Vector3" or t == "Instance" or t == "function" then return nil end
+				return value
+			end
+
+			local function exportItem(item)
+				local out = serializeAutoPasteValue(item)
+				if type(out) ~= "table" then error("Invalid furniture entry", 0) end
+
+				-- CFrame -> 12 numbers
+				if typeof(item.cframe) == "CFrame" then
+					out.cframe = { item.cframe:GetComponents() }
+				elseif type(item.cframe) == "table" and #item.cframe == 12 then
+					out.cframe = item.cframe
+				else
+					error("Invalid CFrame for " .. tostring(item.id), 0)
+				end
+
+				-- Colors -> { ["1"] = {r,g,b}, ... }
+				local colors = {}
+				for index, color in pairs(item.colors or {}) do
+					local r, g, b
+					if typeof(color) == "Color3" then
+						r, g, b = color.R, color.G, color.B
+					elseif type(color) == "table" then
+						r = color[1] or color.R or color.r
+						g = color[2] or color.G or color.g
+						b = color[3] or color.B or color.b
+					end
+					if r and g and b then
+						colors[tostring(tonumber(index) or index)] = { r, g, b }
+					end
+				end
+				out.colors = colors
+				return out
+			end
+
+			local function exportHouse(houseData, target)
+				local keys = {}
+				for key in pairs(houseData.furniture or {}) do table.insert(keys, key) end
+				table.sort(keys, function(a, b)
+					local na, nb = tonumber(a), tonumber(b)
+					if na and nb then return na < nb end
+					return tostring(a) < tostring(b)
+				end)
+
+				local list = {}
+				for _, key in ipairs(keys) do
+					table.insert(list, exportItem(houseData.furniture[key]))
+				end
+
+				local houseType = getFileHouseType(houseData)
+				local ambiance = houseData.ambiance and plainColors(houseData.ambiance) or nil
+
+				local rooms = {}
+				for room, surfaces in pairs(houseData.textures or {}) do
+					if type(room) == "string" and type(surfaces) == "table" then
+						table.insert(rooms, room)
+					end
+				end
+				table.sort(rooms)
+
+				if target == "Rage" then
+					local furniture = {}
+					for i, item in ipairs(list) do furniture[tostring(i)] = item end
+					local textures = {}
+					for _, room in ipairs(rooms) do
+						local s = houseData.textures[room]
+						textures[room] = {}
+						if s.walls then textures[room].walls = s.walls end
+						if s.floors then textures[room].floors = s.floors end
+					end
+					return {
+						building_type = houseType,
+						furniture = furniture,
+						textures = textures,
+						ambiance = ambiance,
+					}, #list
+				else -- TBI
+					local textures = {}
+					for _, room in ipairs(rooms) do
+						local s = houseData.textures[room]
+						if s.walls then table.insert(textures, { room = room, id = s.walls, type = "walls" }) end
+						if s.floors then table.insert(textures, { room = room, id = s.floors, type = "floors" }) end
+					end
+					return {
+						buildingType = houseType,
+						furnitures = list,
+						textures = textures,
+						ambiance = ambiance,
+					}, #list
+				end
+			end
+
+			local function refreshExportFiles()
+				local options = {}
+				local listed, files = pcall(listfiles, houseFilesPath)
+				if listed and type(files) == "table" then
+					for _, path in ipairs(files) do
+						local name = getBaseFileName(path)
+						if (name:sub(-5) == ".json" or name:sub(-4) == ".txt" or name:sub(-4) == ".lua")
+							and (exportSearch == "" or string.find(string.lower(name), string.lower(exportSearch), 1, true)) then
+							table.insert(options, name)
+						end
+					end
+				end
+				table.sort(options, naturalSort)
+				if exportDropdown then
+					pcall(function() exportDropdown:Refresh(options, true) end)
+				end
+				return #options
+			end
+
+			ConverterTab:CreateSection("Export Cubix Files To Rage / TBI")
+
+			ConverterTab:CreateDropdown({
+				Name = "Export Format",
+				Options = { "Rage", "TBI" },
+				CurrentOption = { "Rage" },
+				MultipleOptions = false,
+				Flag = "ExportTargetFormat",
+				Callback = function(value)
+					local choice = type(value) == "table" and value[1] or value
+					if choice == "Rage" or choice == "TBI" then exportTarget = choice end
+				end,
+			})
+
+			ConverterTab:CreateInput({
+				Name = "Search Export Files",
+				PlaceholderText = "Type to filter files...",
+				RemoveTextAfterFocusLost = false,
+				Callback = function(value)
+					exportSearch = tostring(value or "")
+					refreshExportFiles()
+				end,
+			})
+
+			exportDropdown = ConverterTab:CreateDropdown({
+				Name = "Cubix File(s) to Export",
+				Options = {},
+				CurrentOption = {},
+				MultipleOptions = true,
+				Callback = function(_) end,
+			})
+
+			ConverterTab:CreateButton({
+				Name = "Refresh Export List",
+				Callback = function()
+					local n = refreshExportFiles()
+					Rayfield:Notify({ Title = "Export", Content = n .. " file(s) found", Duration = 2 })
+				end,
+			})
+
+			ConverterTab:CreateButton({
+				Name = "Export Selected",
+				Callback = function()
+					if exportBusy then return end
+					local selected = exportDropdown.CurrentOption
+					if type(selected) == "string" then selected = { selected } end
+					if type(selected) ~= "table" or #selected == 0 then
+						return Rayfield:Notify({ Title = "Export", Content = "Select at least one file", Duration = 3 })
+					end
+
+					exportBusy = true
+					local target = exportTarget
+					local done, failed = 0, 0
+
+					pcall(function()
+						if not isfolder(houseFSPath) then makefolder(houseFSPath) end
+						if not isfolder(exportPath) then makefolder(exportPath) end
+					end)
+
+					for _, filename in ipairs(selected) do
+						local ok, result = pcall(function()
+							local houseData, loadErr = loadHouseDataFromFile(filename)
+							if not houseData then error(loadErr or "Could not load file", 0) end
+							local exported, count = exportHouse(houseData, target)
+							local encoded = HttpService:JSONEncode(exported)
+
+							local base = sanitizeFileName(getBaseFileName(filename)) or "house"
+							local name, suffix = base .. " (" .. target .. ").json", 2
+							while isfile(exportPath .. "/" .. name) do
+								name = base .. " (" .. target .. " " .. suffix .. ").json"
+								suffix += 1
+							end
+							writefile(exportPath .. "/" .. name, encoded)
+							return name, count
+						end)
+
+						if ok then
+							done += 1
+							print("[Cubix Export] " .. tostring(filename) .. " -> HouseFS/Export/" .. tostring(result))
+						else
+							failed += 1
+							warn("[Cubix Export] " .. tostring(filename) .. " failed: " .. tostring(result))
+						end
+						task.wait()
+					end
+
+					exportBusy = false
+					status:Set("Exported " .. done .. " file(s) as " .. target .. " | Folder: HouseFS/Export")
+					Rayfield:Notify({
+						Title = "Export",
+						Content = "Exported " .. done .. " as " .. target
+							.. (failed > 0 and ("\n" .. failed .. " failed (see console)") or "")
+							.. "\nSaved in HouseFS/Export",
+						Duration = 6,
+					})
+				end,
+			})
+
+			refreshExportFiles()
 			refreshSources()
 		end
 	end
