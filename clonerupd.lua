@@ -438,11 +438,13 @@ local function loadMain()
 				status_label:Set("Building Status: " .. s)
 			end)
 		end
+
 		function updateprog(p)
 			pcall(function()
 				prog_label:Set("Building Prog: " .. p)
 			end)
 		end
+
 		function updateitem(i)
 			pcall(function()
 				item_label:Set("Items: " .. i)
@@ -1508,6 +1510,7 @@ local function loadMain()
 		if queueSyncing or autoPasteConfigReady then return end
 		restoreQueueFromSaved(self.CurrentValue)
 	end
+
 	if type(Rayfield.Flags) == "table" then
 		Rayfield.Flags["AutoPasteQueueData"] = queueFlag
 	end
@@ -2001,7 +2004,8 @@ local function loadMain()
 
 				print("[Cubix Recent] ---- Recently Completed Houses (" .. #records .. ") ----")
 				for _, record in ipairs(records) do
-					local fileName = tostring(record.file or record.source or "Unknown"):gsub("%.json$", ""):gsub("%.txt$", ""):gsub("%.lua$", "")
+					local fileName = tostring(record.file or record.source or "Unknown"):gsub("%.json$", ""):gsub(
+					"%.txt$", ""):gsub("%.lua$", "")
 					print(tostring(record.name or record.house_id) .. " " .. fileName .. " done")
 				end
 				if #records == 0 then
@@ -4789,7 +4793,7 @@ local function loadMain()
 					pcall(function() remote:InvokeServer(player, true) end)
 					pcall(function() remote:FireServer(true) end)
 				end)
-				task.wait(0.5)
+				task.wait()
 			end
 
 			for _ = 1, 8 do
@@ -4800,7 +4804,7 @@ local function loadMain()
 					pcall(function() remote:FireServer() end)
 					pcall(function() remote:InvokeServer() end)
 				end)
-				task.wait(0.75)
+				task.wait()
 			end
 
 			for _ = 1, 32 do
@@ -4811,7 +4815,7 @@ local function loadMain()
 					pcall(function() remote:FireServer() end)
 					pcall(function() remote:InvokeServer() end)
 				end)
-				task.wait(0.75)
+				task.wait()
 			end
 
 			if activeAcceptedTradeAt == acceptedAt then
@@ -4941,144 +4945,145 @@ local function loadMain()
 
 	-- Wrapped in do/end so its locals don't count toward the 200-local limit of loadMain
 	do
-	local PastebinTab = Window:CreateTab("Pastebin", "clipboard")
-	local userPastebinDevKey = ""
-	local userPastebinUsername = ""
-	local userPastebinPassword = ""
+		local PastebinTab = Window:CreateTab("Pastebin", "clipboard")
+		local userPastebinDevKey = ""
+		local userPastebinUsername = ""
+		local userPastebinPassword = ""
 
-	PastebinTab:CreateLabel(
-		"TO GET DEV API KEY YOU NEED TO MAKE ACCOUNT ON PASTEBIN AFTER THAT GO TO https://pastebin.com/doc_api AND COPY YOUR DEV API KEY",
-		"info"
-	)
-	PastebinTab:CreateDivider()
+		PastebinTab:CreateLabel(
+			"TO GET DEV API KEY YOU NEED TO MAKE ACCOUNT ON PASTEBIN AFTER THAT GO TO https://pastebin.com/doc_api AND COPY YOUR DEV API KEY",
+			"info"
+		)
+		PastebinTab:CreateDivider()
 
-	-- No Flags on these three on purpose: Rayfield saves config files in plain text.
-	PastebinTab:CreateInput({
-		Name = "Pastebin Dev API Key (Required)",
-		PlaceholderText = "Paste ONLY the API key (not a link)",
-		RemoveTextAfterFocusLost = false,
-		Callback = function(value)
-			value = tostring(value):gsub("%s+", ""):gsub("YouruniquedeveloperAPIkey:", ""):gsub(
-				"Your%w+developer%w+API%w+key:", "")
-			userPastebinDevKey = value
-		end,
-	})
-	PastebinTab:CreateInput({
-		Name = "Pastebin Username",
-		PlaceholderText = "Your Pastebin username",
-		RemoveTextAfterFocusLost = false,
-		Callback = function(value) userPastebinUsername = value end,
-	})
-	PastebinTab:CreateInput({
-		Name = "Pastebin Password",
-		PlaceholderText = "Your Pastebin password",
-		RemoveTextAfterFocusLost = false,
-		Callback = function(value) userPastebinPassword = value end,
-	})
+		-- No Flags on these three on purpose: Rayfield saves config files in plain text.
+		PastebinTab:CreateInput({
+			Name = "Pastebin Dev API Key (Required)",
+			PlaceholderText = "Paste ONLY the API key (not a link)",
+			RemoveTextAfterFocusLost = false,
+			Callback = function(value)
+				value = tostring(value):gsub("%s+", ""):gsub("YouruniquedeveloperAPIkey:", ""):gsub(
+					"Your%w+developer%w+API%w+key:", "")
+				userPastebinDevKey = value
+			end,
+		})
+		PastebinTab:CreateInput({
+			Name = "Pastebin Username",
+			PlaceholderText = "Your Pastebin username",
+			RemoveTextAfterFocusLost = false,
+			Callback = function(value) userPastebinUsername = value end,
+		})
+		PastebinTab:CreateInput({
+			Name = "Pastebin Password",
+			PlaceholderText = "Your Pastebin password",
+			RemoveTextAfterFocusLost = false,
+			Callback = function(value) userPastebinPassword = value end,
+		})
 
-	local pasteNameInput = PastebinTab:CreateInput({
-		Name = "House Name for Pastebin",
-		PlaceholderText = "Enter house name (optional)",
-		RemoveTextAfterFocusLost = false,
-		Callback = function() end,
-	})
+		local pasteNameInput = PastebinTab:CreateInput({
+			Name = "House Name for Pastebin",
+			PlaceholderText = "Enter house name (optional)",
+			RemoveTextAfterFocusLost = false,
+			Callback = function() end,
+		})
 
-	local function LoadHouseFromPastebin(pasteValue)
-		local houseData, pasteIdOrErr = loadHouseDataFromPastebin(pasteValue)
-		if not houseData then
-			return Rayfield:Notify({ Title = "Error", Content = tostring(pasteIdOrErr), Duration = 4 })
-		end
-		savedhouse = houseData
-		local furniturecost = 0
-		for _, v in pairs(savedhouse.furniture or {}) do
-			if furnituresdb[v.id] then
-				furniturecost += furnituresdb[v.id]
-					.cost or 0
+		local function LoadHouseFromPastebin(pasteValue)
+			local houseData, pasteIdOrErr = loadHouseDataFromPastebin(pasteValue)
+			if not houseData then
+				return Rayfield:Notify({ Title = "Error", Content = tostring(pasteIdOrErr), Duration = 4 })
 			end
-		end
-		local texturecost = 0
-		for _, v in pairs(savedhouse.textures or {}) do
-			if texturesdb.walls[v.walls] then texturecost += texturesdb.walls[v.walls].cost or 0 end
-			if texturesdb.floors[v.floors] then texturecost += texturesdb.floors[v.floors].cost or 0 end
-		end
-		local t_count = counttextures(savedhouse.textures)
-		local amb = savedhouse.ambiance and "Yes" or "No"
-		local typ = savedhouse.building_type or "-"
-		task.spawn(setscaninfo, countfurnitures(savedhouse.furniture), furniturecost, t_count, texturecost, amb, typ)
-		Rayfield:Notify({ Title = "Success", Content = "House loaded from Pastebin", Duration = 3, Image = "circle-check" })
-	end
-
-	PastebinTab:CreateInput({
-		Name = "Pastebin Link / ID",
-		PlaceholderText = "https://pastebin.com/xxxxxx or xxxxxx",
-		RemoveTextAfterFocusLost = true,
-		WaitTime = 2,
-		Callback = function(value) LoadHouseFromPastebin(value) end,
-	})
-
-	PastebinTab:CreateButton({
-		Name = "Save House to Pastebin",
-		Callback = function()
-			if not savedhouse then
-				return Rayfield:Notify({ Title = "Error", Content = "No house has been scanned or loaded", Duration = 3 })
-			end
-			if #userPastebinDevKey < 20 or not userPastebinDevKey:match("^[%w]+$") then
-				return Rayfield:Notify({
-					Title = "Invalid API Key",
-					Content =
-					"Paste ONLY the Pastebin Dev API key.\nDo not paste a URL.",
-					Duration = 5
-				})
-			end
-			local clean_house = deepCopy(savedhouse)
+			savedhouse = houseData
 			local furniturecost = 0
-			for _, v in pairs(clean_house.furniture or {}) do
-				if furnituresdb[v.id] then furniturecost += furnituresdb[v.id].cost or 0 end
-				v.hash = nil
-				v.was_free = nil
-				v.no_value = nil
-				v.was_default = nil
-				v.item_category = nil
-				v.item_kind = nil
-				v.occupied = v.occupied or nil
-				v.door_position = nil
-				v.last_position = nil
-				v.on = nil
+			for _, v in pairs(savedhouse.furniture or {}) do
+				if furnituresdb[v.id] then
+					furniturecost += furnituresdb[v.id]
+						.cost or 0
+				end
 			end
 			local texturecost = 0
-			for _, v in pairs(clean_house.textures or {}) do
+			for _, v in pairs(savedhouse.textures or {}) do
 				if texturesdb.walls[v.walls] then texturecost += texturesdb.walls[v.walls].cost or 0 end
 				if texturesdb.floors[v.floors] then texturecost += texturesdb.floors[v.floors].cost or 0 end
 			end
-			clean_house.total_cost = furniturecost + texturecost
-			clean_house.furniture_quantity = countfurnitures(clean_house.furniture)
-			clean_house.saved_by = "Cubix-HouseCloner"
-			clean_house.properties = nil
-			clean_house.house_id = nil
-			clean_house.listed_for_trade = nil
-			clean_house.unique = nil
-			clean_house.active_addons = nil
-			clean_house.allows_coop_building = nil
-			clean_house.house_pos = nil
-			clean_house.textures_hash = nil
-			clean_house.player = nil
-			local serializableHouse = serializeAutoPasteValue(clean_house)
-			local ok, encoded = pcall(function() return HttpService:JSONEncode(serializableHouse) end)
-			if not ok then return Rayfield:Notify({ Title = "Error", Content = "Failed to encode house data", Duration = 3 }) end
-			local apiUserKey, loginErr = getUserKey(userPastebinDevKey, userPastebinUsername, userPastebinPassword)
-			if not apiUserKey and loginErr ~= "NO_LOGIN" then
-				Rayfield:Notify({ Title = "Warning", Content = "Pastebin login failed; posting as guest", Duration = 3 })
-			end
-			local inputtedName = pasteNameInput.CurrentValue or ""
-			local pasteName = "CubixHouse" .. (inputtedName ~= "" and "_" .. inputtedName or "")
-			local result, err = createPaste(encoded, pasteName, userPastebinDevKey, apiUserKey)
-			if err or not result then
-				return Rayfield:Notify({ Title = "Pastebin Error", Content = tostring(err or result), Duration = 6 })
-			end
-			if setclipboard then setclipboard(result) end
-			Rayfield:Notify({ Title = "Success", Content = "House saved to Pastebin\nLink copied to clipboard", Duration = 8 })
-		end,
-	})
+			local t_count = counttextures(savedhouse.textures)
+			local amb = savedhouse.ambiance and "Yes" or "No"
+			local typ = savedhouse.building_type or "-"
+			task.spawn(setscaninfo, countfurnitures(savedhouse.furniture), furniturecost, t_count, texturecost, amb, typ)
+			Rayfield:Notify({ Title = "Success", Content = "House loaded from Pastebin", Duration = 3, Image =
+			"circle-check" })
+		end
+
+		PastebinTab:CreateInput({
+			Name = "Pastebin Link / ID",
+			PlaceholderText = "https://pastebin.com/xxxxxx or xxxxxx",
+			RemoveTextAfterFocusLost = true,
+			WaitTime = 2,
+			Callback = function(value) LoadHouseFromPastebin(value) end,
+		})
+
+		PastebinTab:CreateButton({
+			Name = "Save House to Pastebin",
+			Callback = function()
+				if not savedhouse then
+					return Rayfield:Notify({ Title = "Error", Content = "No house has been scanned or loaded", Duration = 3 })
+				end
+				if #userPastebinDevKey < 20 or not userPastebinDevKey:match("^[%w]+$") then
+					return Rayfield:Notify({
+						Title = "Invalid API Key",
+						Content =
+						"Paste ONLY the Pastebin Dev API key.\nDo not paste a URL.",
+						Duration = 5
+					})
+				end
+				local clean_house = deepCopy(savedhouse)
+				local furniturecost = 0
+				for _, v in pairs(clean_house.furniture or {}) do
+					if furnituresdb[v.id] then furniturecost += furnituresdb[v.id].cost or 0 end
+					v.hash = nil
+					v.was_free = nil
+					v.no_value = nil
+					v.was_default = nil
+					v.item_category = nil
+					v.item_kind = nil
+					v.occupied = v.occupied or nil
+					v.door_position = nil
+					v.last_position = nil
+					v.on = nil
+				end
+				local texturecost = 0
+				for _, v in pairs(clean_house.textures or {}) do
+					if texturesdb.walls[v.walls] then texturecost += texturesdb.walls[v.walls].cost or 0 end
+					if texturesdb.floors[v.floors] then texturecost += texturesdb.floors[v.floors].cost or 0 end
+				end
+				clean_house.total_cost = furniturecost + texturecost
+				clean_house.furniture_quantity = countfurnitures(clean_house.furniture)
+				clean_house.saved_by = "Cubix-HouseCloner"
+				clean_house.properties = nil
+				clean_house.house_id = nil
+				clean_house.listed_for_trade = nil
+				clean_house.unique = nil
+				clean_house.active_addons = nil
+				clean_house.allows_coop_building = nil
+				clean_house.house_pos = nil
+				clean_house.textures_hash = nil
+				clean_house.player = nil
+				local serializableHouse = serializeAutoPasteValue(clean_house)
+				local ok, encoded = pcall(function() return HttpService:JSONEncode(serializableHouse) end)
+				if not ok then return Rayfield:Notify({ Title = "Error", Content = "Failed to encode house data", Duration = 3 }) end
+				local apiUserKey, loginErr = getUserKey(userPastebinDevKey, userPastebinUsername, userPastebinPassword)
+				if not apiUserKey and loginErr ~= "NO_LOGIN" then
+					Rayfield:Notify({ Title = "Warning", Content = "Pastebin login failed; posting as guest", Duration = 3 })
+				end
+				local inputtedName = pasteNameInput.CurrentValue or ""
+				local pasteName = "CubixHouse" .. (inputtedName ~= "" and "_" .. inputtedName or "")
+				local result, err = createPaste(encoded, pasteName, userPastebinDevKey, apiUserKey)
+				if err or not result then
+					return Rayfield:Notify({ Title = "Pastebin Error", Content = tostring(err or result), Duration = 6 })
+				end
+				if setclipboard then setclipboard(result) end
+				Rayfield:Notify({ Title = "Success", Content = "House saved to Pastebin\nLink copied to clipboard", Duration = 8 })
+			end,
+		})
 	end
 
 	local function initializeFileManagementTabs()
