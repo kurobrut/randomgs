@@ -1,47 +1,4 @@
 
---[[
-    ADOPT ME | AUTO TRADE
-    Clean Rayfield Edition
-
-    Trading:
-      Player to trade
-      Update players dropdown
-      Autotrade
-      Auto Accept Everyone
-      Disable Popups
-
-    Toggle settings:
-      Trade settings (exclude filters)
-      Amount to trade
-      Categories to trade from
-      Items to trade (None = all)
-      Refresh available items
-      Clear selected items
-
-    Features:
-      - Rayfield autosave
-      - Category-only trading
-      - Up to 18 items per trade
-      - Total quota across multiple trades
-      - Auto accept incoming requests
-      - Auto accept negotiation
-      - Auto confirm trade
-      - Optional dialog hiding
-      - Automatic inventory refresh
-      - Completion notifications
-      - Single-instance shutdown
-
-    IMPORTANT:
-      Disable Popups hides DialogApp.Dialog,
-      which may be used for other game dialogs.
-
-      Auto Accept Everyone only automatically
-      confirms trades when your outgoing offer
-      is completely empty.
-
-      Inventory removal does not guarantee a
-      successful trade receipt.
-]]
 
 if not game:IsLoaded() then
     game.Loaded:Wait()
@@ -51,6 +8,7 @@ end
 
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
+local VirtualUser = game:GetService("VirtualUser")
 
 local LP = Players.LocalPlayer
 local API = RS:WaitForChild("API")
@@ -120,6 +78,7 @@ local running = true
 local autoTrade = false
 local autoEveryone = false
 local disablePopups = false
+local antiAfkEnabled = true
 
 local tradeGeneration = 0
 local everyoneGeneration = 0
@@ -131,11 +90,13 @@ local inventoryRefreshing = false
 local restoringConfig = false
 
 local connections = {}
+local antiAfkConnection = nil
 
 local Rayfield
 local TradeToggle
 local EveryoneToggle
 local PopupToggle
+local AntiAfkToggle
 local PlayerDropdown
 local CategoryDropdown
 local ItemDropdown
@@ -284,9 +245,43 @@ local function FireRemote(name, ...)
     end)
 end
 
+--// ANTI-AFK
+
+local function SetAntiAFK(enabled)
+    antiAfkEnabled = enabled == true
+
+    if antiAfkConnection then
+        pcall(function()
+            antiAfkConnection:Disconnect()
+        end)
+
+        antiAfkConnection = nil
+    end
+
+    if not antiAfkEnabled or not running then
+        Log("Anti-AFK disabled")
+        return
+    end
+
+    antiAfkConnection = LP.Idled:Connect(function()
+        if not running or not antiAfkEnabled then
+            return
+        end
+
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(
+                Vector2.new(0, 0)
+            )
+        end)
+
+        Log("Anti-AFK activity triggered")
+    end)
+
+    Log("Anti-AFK enabled")
+end
+
 --// DISABLE POPUPS
---// Only hides PlayerGui.DialogApp.Dialog.
---// Does not disable the main TradeApp.
 
 local PlayerGui = LP:WaitForChild("PlayerGui")
 local popupConnections = {}
@@ -299,6 +294,7 @@ local function DisconnectPopupConnections()
             connection:Disconnect()
         end)
     end
+
     table.clear(popupConnections)
 end
 
@@ -310,6 +306,7 @@ local function HideDialog()
     local dialogApp = PlayerGui:FindFirstChild(
         "DialogApp"
     )
+
     local dialog = dialogApp
         and dialogApp:FindFirstChild("Dialog")
 
@@ -351,10 +348,6 @@ local function SetDisablePopups(value)
     else
         DisconnectPopupConnections()
 
-        -- Stop controlling visibility.
-        -- Restore the state seen before hiding,
-        -- only if that original instance remains.
-
         if currentDialog
             and currentDialog.Parent
             and originalDialogVisible ~= nil then
@@ -370,7 +363,6 @@ local function SetDisablePopups(value)
     end
 end
 
--- Watch for the dialog being recreated.
 Track(
     PlayerGui.DescendantAdded:Connect(function(obj)
         if not running or not disablePopups then
@@ -695,8 +687,6 @@ local function ApplyItems(value)
 
     local chosen = Multi(value)
 
-    -- Preserve selections in other categories.
-
     for _, key in pairs(State.VisibleItems) do
         State.Items[key] = nil
     end
@@ -711,8 +701,6 @@ local function ApplyItems(value)
 end
 
 --// MATCHING INVENTORY
---// Category selected + no items = all eligible
---// items from that category.
 
 local function MatchingInventory()
     local inventory = ReadInventory()
@@ -1669,7 +1657,7 @@ EveryoneToggle = TradingTab:CreateToggle({
     end
 })
 
---// NEW: DISABLE POPUPS
+--// DISABLE POPUPS
 
 PopupToggle = TradingTab:CreateToggle({
     Name = "Disable Popups",
@@ -1680,6 +1668,26 @@ PopupToggle = TradingTab:CreateToggle({
         SetDisablePopups(value)
     end
 })
+
+--// ANTI-AFK TOGGLE
+
+AntiAfkToggle = TradingTab:CreateToggle({
+    Name = "Anti-AFK",
+    CurrentValue = true,
+    Flag = "AT_AntiAFK",
+
+    Callback = function(value)
+        if restoringConfig then
+            antiAfkEnabled = value == true
+            return
+        end
+
+        SetAntiAFK(value)
+    end
+})
+
+-- Start Anti-AFK by default.
+SetAntiAFK(true)
 
 --// SETTINGS TAB
 
@@ -1781,9 +1789,12 @@ autoEveryone = false
 
 restoringConfig = false
 
--- Apply the saved popup preference as
--- loaded by Rayfield.
+-- Ensure Anti-AFK is running if enabled.
+if antiAfkEnabled then
+    SetAntiAFK(true)
+end
 
+-- Apply popup preference.
 if disablePopups then
     HideDialog()
 end
@@ -2065,6 +2076,7 @@ ENV.__RayfieldAutoTradeStop = function()
     everyoneGeneration += 1
 
     SetDisablePopups(false)
+    SetAntiAFK(false)
 
     for _, connection in ipairs(connections) do
         pcall(function()
@@ -2082,4 +2094,4 @@ ENV.__RayfieldAutoTradeStop = function()
     end)
 end
 
-Log("Auto Trade with Disable Popups loaded")
+Log("Auto Trade with Anti-AFK loaded")
