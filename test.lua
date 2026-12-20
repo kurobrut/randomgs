@@ -613,6 +613,8 @@ local function loadMain()
 	local queueKaliremHouses
 	local processAutoList
 	local autoBuyQueuedHouses
+	local autoBuyAndFindQueuedHouse
+	local renameQueuedHouseAfterPaste
 	local autoBuyQueuedEnabled = false
 	local autoBuyQueuedRunning = false
 	local autoBuyQueuedToggle
@@ -1588,9 +1590,11 @@ local function loadMain()
 		Callback = function(value)
 			autoBuyQueuedEnabled = value
 			autoSaveAutoPasteConfig()
-			if value and #fileQueue > 0 and autoBuyQueuedHouses then
-				autoBuyQueuedHouses()
-			end
+			Rayfield:Notify({
+				Title = "Auto Buy Queue",
+				Content = value and "Enabled: one file at a time — buy, activate/enter, paste, verify, exit, then rename before the next file." or "Disabled: Auto Paste will use houses you already own.",
+				Duration = 4,
+			})
 		end,
 	})
 
@@ -1683,9 +1687,6 @@ local function loadMain()
 			rebuildQueueLabel()
 			setAPFileInfo()
 			autoSaveAutoPasteConfig()
-			if added > 0 and autoBuyQueuedEnabled and autoBuyQueuedHouses then
-				autoBuyQueuedHouses()
-			end
 			if added > 0 then
 				Rayfield:Notify({ Title = "File Queue", Content = added .. " file(s) added", Duration = 3 })
 			end
@@ -1756,9 +1757,6 @@ local function loadMain()
 			rebuildQueueLabel()
 			setAPFileInfo()
 			autoSaveAutoPasteConfig()
-			if autoBuyQueuedEnabled and autoBuyQueuedHouses then
-				autoBuyQueuedHouses()
-			end
 
 			Rayfield:Notify({
 				Title = "Pastebin Queue",
@@ -2031,6 +2029,63 @@ local function loadMain()
 	autoPasteProgress = AutoPasteTab:CreateLabel("Progress: -", "trending-up")
 	autoPasteFileInfo = AutoPasteTab:CreateLabel("File Queue: 0 file(s)", "list")
 	autoPasteQueueCostLabel = AutoPasteTab:CreateLabel("Queued Total Cost: $0", "list")
+
+	-- Pawify-style per-house progress board. Status symbols carry the colour:
+	-- green = pasted, red = failed, white = not yet, yellow = partial/interrupted.
+	AutoPasteTab:CreateSection("House Paste Progress")
+	local autoPasteBoardLabel = AutoPasteTab:CreateLabel(
+		"🟢 0 pasted   🟡 0 partial   ⚪ 0 not yet   🔴 0 failed\\nNo paste run yet.",
+		"clipboard-list"
+	)
+	local autoPasteBoardRows = {}
+
+	local function refreshAutoPasteBoard()
+		local counts = { pasted = 0, partial = 0, pending = 0, failed = 0 }
+		local lines = {}
+		for _, row in ipairs(autoPasteBoardRows) do
+			counts[row.state] = (counts[row.state] or 0) + 1
+			local icon = row.state == "pasted" and "🟢"
+				or row.state == "partial" and "🟡"
+				or row.state == "failed" and "🔴" or "⚪"
+			table.insert(lines, icon .. " " .. tostring(row.name) .. "  —  " .. tostring(row.detail or row.state))
+		end
+		local header = ("🟢 %d pasted   🟡 %d partial   ⚪ %d not yet   🔴 %d failed"):format(
+			counts.pasted, counts.partial, counts.pending, counts.failed
+		)
+		pcall(function() autoPasteBoardLabel:Set(header .. (#lines > 0 and ("\\n" .. table.concat(lines, "\\n")) or "")) end)
+	end
+
+	local function resetAutoPasteBoard(ids)
+		table.clear(autoPasteBoardRows)
+		for _, houseId in ipairs(ids or {}) do
+			table.insert(autoPasteBoardRows, {
+				id = tostring(houseId),
+				name = tostring(autoPasteSelections[houseId] or houseId),
+				state = "pending",
+				detail = "Not started",
+			})
+		end
+		refreshAutoPasteBoard()
+	end
+
+	local function setAutoPasteBoard(houseId, state, detail)
+		local key = tostring(houseId)
+		for _, row in ipairs(autoPasteBoardRows) do
+			if row.id == key then
+				row.state = state
+				row.detail = detail or state
+				refreshAutoPasteBoard()
+				return
+			end
+		end
+		table.insert(autoPasteBoardRows, {
+			id = key,
+			name = tostring(autoPasteSelections[houseId] or houseId),
+			state = state,
+			detail = detail or state,
+		})
+		refreshAutoPasteBoard()
+	end
 
 	local function setAPStatus(s) pcall(function() autoPasteStatus:Set("Status: " .. s) end) end
 	local function setAPProg(s) pcall(function() autoPasteProgress:Set("Progress: " .. s) end) end
@@ -2604,7 +2659,7 @@ local function loadMain()
 			refreshOwnedHouses()
 			local candidateIds = kaliremAP.buildCandidateIds()
 
-			if #candidateIds == 0 then
+			if #candidateIds == 0 and not (autoPasteSource == "filequeue" and autoBuyQueuedEnabled) then
 				return Rayfield:Notify({
 					Title = "Auto Paste",
 					Content = kaliremAP.enabled
@@ -2630,6 +2685,7 @@ local function loadMain()
 
 			autoPasteRunning = true
 			stopFlag = false
+			resetAutoPasteBoard(candidateIds)
 
 			task.spawn(function()
 				setAPStatus("Running")
@@ -2652,8 +2708,17 @@ local function loadMain()
 							expectedType = getSavedHouseExactType(savedhouse)
 						end
 						setAPProg(i .. "/" .. total .. " - " .. houseName)
-						if pasteIntoHouse(houseId, houseName, savedhouse, autoPasteMode, expectedType, "Loaded House") == true then
+						local pasteResult = pasteIntoHouse(houseId, houseName, savedhouse, autoPasteMode, expectedType, "Loaded House")
+						if pasteResult == true then
+							setAutoPasteBoard(houseId, "pasted", "Paste completed")
 							Rayfield:Notify({ Title = "Auto Paste", Content = houseName .. " done", Duration = 2 })
+						else
+							local cp = pasteCheckpoint
+							local wasPartial = type(cp) == "table"
+								and tostring(cp.house_id) == tostring(houseId)
+								and (cp.state == "clearing" or cp.state == "pasting")
+							setAutoPasteBoard(houseId, wasPartial and "partial" or "failed",
+								wasPartial and "Interrupted — partial work may remain" or "Paste failed")
 						end
 						task.wait(1)
 					end
@@ -2667,27 +2732,49 @@ local function loadMain()
 						local fileEntry = fileQueue[fileIndex]
 						local currentProgress = math.min(progressIndex + 1, totalFiles)
 						local fileType = getFileHouseType(fileEntry.houseData)
-						local matchedId = findMatchingHouse(fileType, candidateIds, usedHouseIds)
-
-						if not matchedId then
-							Rayfield:Notify({
-								Title = "Auto Paste",
-								Content = "No matching house for " ..
-									fileEntry.filename .. " [" .. fileType .. "], skipping",
-								Duration = 5,
-							})
-							progressIndex += 1
-							fileIndex += 1
-							continue
+						local matchedId, houseName
+						if autoBuyQueuedEnabled then
+							setAPStatus("Buying house for " .. tostring(fileEntry.filename))
+							matchedId, houseName = autoBuyAndFindQueuedHouse(fileType)
+							if not matchedId then
+								Rayfield:Notify({ Title = "Auto Buy", Content = tostring(houseName), Duration = 6 })
+								setAutoPasteBoard("queue-" .. tostring(fileIndex), "failed", "Purchase failed: " .. tostring(fileEntry.filename))
+								progressIndex += 1
+								fileIndex += 1
+								continue
+							end
+							usedHouseIds[matchedId] = true
+							autoPasteSelections[matchedId] = houseName
+						else
+							matchedId = findMatchingHouse(fileType, candidateIds, usedHouseIds)
+							if not matchedId then
+								Rayfield:Notify({ Title = "Auto Paste", Content = "No matching owned house for " .. tostring(fileEntry.filename) .. " [" .. fileType .. "], skipping", Duration = 5 })
+								progressIndex += 1
+								fileIndex += 1
+								continue
+							end
+							houseName = autoPasteSelections[matchedId] or tostring(matchedId)
 						end
-
-						local houseName = autoPasteSelections[matchedId] or tostring(matchedId)
-						setAPProg(currentProgress ..
-							"/" .. totalFiles .. " - " .. fileEntry.filename .. " -> " .. houseName)
+						setAPProg(currentProgress .. "/" .. totalFiles .. " - " .. fileEntry.filename .. " -> " .. houseName)
 
 						local pasteResult = pasteIntoHouse(matchedId, houseName, fileEntry.houseData, autoPasteMode,
 							fileType, fileEntry.filename)
+						if pasteResult == true and autoBuyQueuedEnabled then
+							-- Pawify-style sequential batch: finish the current house completely
+							-- (paste/verification, exit, rename) before buying the next file's house.
+							if not renameQueuedHouseAfterPaste(matchedId) then
+								setAutoPasteBoard(matchedId, "partial", "Paste completed; rename not confirmed — queue kept")
+								Rayfield:Notify({
+									Title = "Auto Paste Paused",
+									Content = "The house was pasted, but its rename was not confirmed. The file stays in the queue; fix the rename and restart before continuing.",
+									Duration = 8,
+								})
+								autoPasteRunning = false
+								break
+							end
+						end
 						if pasteResult == true then
+							setAutoPasteBoard(matchedId, "pasted", "Pasted " .. tostring(fileEntry.filename))
 							progressIndex += 1
 							usedHouseIds[matchedId] = true
 
@@ -2702,8 +2789,15 @@ local function loadMain()
 								Duration = 3,
 							})
 						elseif pasteResult == "type_mismatch" then
+							setAutoPasteBoard(matchedId, "failed", "House type mismatch")
 							usedHouseIds[matchedId] = true
 						else
+							local cp = pasteCheckpoint
+							local wasPartial = type(cp) == "table"
+								and tostring(cp.house_id) == tostring(matchedId)
+								and (cp.state == "clearing" or cp.state == "pasting")
+							setAutoPasteBoard(matchedId, wasPartial and "partial" or "failed",
+								wasPartial and "Interrupted — partial work may remain" or ("Failed: " .. tostring(fileEntry.filename)))
 							progressIndex += 1
 							fileIndex += 1
 						end
@@ -2738,6 +2832,10 @@ local function loadMain()
 			autoSaveAutoPasteConfig()
 			setAPStatus("Stopped")
 			setAPProg("-")
+			local cp = pasteCheckpoint
+			if type(cp) == "table" and cp.house_id then
+				setAutoPasteBoard(cp.house_id, "partial", "Stopped during " .. tostring(cp.state or "paste"))
+			end
 			Rayfield:Notify({ Title = "Auto Paste", Content = "Stopped", Duration = 3 })
 		end,
 	})
@@ -2983,6 +3081,80 @@ local function loadMain()
 
 			runRenameQueue()
 			return #newHouses
+		end
+
+	-- Sequential Auto Paste mode: buy exactly one matching house, wait for its
+	-- owned-house record, paste into it, then enqueue its rename after exiting.
+	autoBuyAndFindQueuedHouse = function(fileType)
+			if tostring(fileType) == "Tiny Home" then fileType = "micro_2023" end
+			local buyKind = nil
+			for dbKind, data in pairs(HouseDB) do
+				if type(data) ~= "table" or data.is_for_sale ~= true then continue end
+				local candidates = { data.kind, dbKind, data.building_type, data.type, data.name }
+				for _, candidate in ipairs(candidates) do
+					if candidate and (string.lower(tostring(candidate)) == string.lower(tostring(fileType))
+							or isExactSameHouseType(fileType, candidate)) then
+						buyKind = data.kind or dbKind
+						break
+					end
+				end
+				if buyKind then break end
+			end
+			if not buyKind then return nil, "No purchasable house matches " .. tostring(fileType) end
+
+			local before = {}
+			for _, house in pairs(ClientData.get("house_manager") or {}) do
+				if house.house_id then before[tostring(house.house_id)] = true end
+			end
+			local buyOk, buyErr = pcall(function()
+				return Router.get("HousingAPI/BuyHouseWithAddons")
+					:InvokeServer(buyKind, {}, Color3.fromRGB(255, 182, 193))
+			end)
+			if not buyOk then return nil, "Purchase failed: " .. tostring(buyErr) end
+
+			local started = tick()
+			local newHouse = nil
+			repeat
+				for _, house in pairs(ClientData.get("house_manager") or {}) do
+					if house.house_id and not before[tostring(house.house_id)] then
+						newHouse = house
+						break
+					end
+				end
+				if newHouse then break end
+				task.wait(0.4)
+			until tick() - started >= 15 or stopFlag or not autoPasteRunning
+			if not newHouse then return nil, "Purchase was not confirmed; no new owned house appeared" end
+			local actualType = newHouse.building_type or newHouse.house_type or newHouse.kind
+			if actualType and not isExactSameHouseType(fileType, actualType)
+				and not isExactSameHouseType(buyKind, actualType) then
+				return nil, "A new house appeared, but its type did not match the queued file (expected "
+					.. tostring(fileType) .. ", got " .. tostring(actualType) .. ")"
+			end
+			markFreshPurchase(newHouse.house_id)
+			return newHouse.house_id, tostring(newHouse.name or newHouse.house_id), buyKind
+		end
+
+		renameQueuedHouseAfterPaste = function(houseId)
+			local stillOwned = false
+			for _, house in pairs(ClientData.get("house_manager") or {}) do
+				if tostring(house.house_id) == tostring(houseId) then stillOwned = true break end
+			end
+			if not stillOwned then return false end
+			getNextKaliremNumber()
+			renameNextNumber += 1
+			local newName = "Kalirem " .. tostring(renameNextNumber)
+			enqueueHouseRename(houseId, newName)
+			Rayfield:Notify({ Title = "Rename queued", Content = newName, Duration = 2 })
+			runRenameQueue()
+			-- Keep the requested per-file order: do not buy the next house until
+			-- the current rename worker has finished its spaced request/verification.
+			local renameWaitStarted = tick()
+			while renameRunning and tick() - renameWaitStarted < 120 do
+				if stopFlag or not autoPasteRunning then break end
+				task.wait(0.25)
+			end
+			return not renameRunning
 		end
 
 	local function buyOneHouse(kind)
