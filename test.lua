@@ -19,42 +19,36 @@ local HouseDB = Fsys("HouseDB")
 local ClientData = Fsys("ClientData")
 local Router = Fsys("RouterClient")
 
--- Delta compatibility: restore the expected executor thread identity (2).
--- This does not grant Plugin capability or bypass Roblox security restrictions.
-local identitySetter
-if type(setthreadidentity) == "function" then
-	identitySetter = setthreadidentity
-elseif type(set_thread_identity) == "function" then
-	identitySetter = set_thread_identity
-elseif type(setidentity) == "function" then
-	identitySetter = setidentity
-elseif type(syn) == "table" and type(syn.set_thread_identity) == "function" then
-	identitySetter = syn.set_thread_identity
-end
-
-local identityWarningShown = false
 local function restoreIdentity()
-	if not identitySetter then
-		if not identityWarningShown then
-			identityWarningShown = true
-			warn("[Cubix] This Delta environment does not expose a supported thread-identity setter")
-		end
-		return false
+	local setId = setthreadidentity or set_thread_identity or setidentity
+		or (syn and syn.set_thread_identity)
+	if type(setId) == "function" then
+		pcall(setId, 8)
 	end
-
-	local ok, err = pcall(identitySetter, 2)
-	if not ok and not identityWarningShown then
-		identityWarningShown = true
-		warn("[Cubix] Could not set thread identity to 2: " .. tostring(err))
-	end
-	return ok
 end
 
--- Apply identity 2 before initializing the UI library.
-restoreIdentity()
+local function withIdentity(module)
+	if type(module) ~= "table" then return module end
+	return setmetatable({}, {
+		__index = function(_, key)
+			local value = module[key]
+			if type(value) == "function" then
+				return function(...)
+					restoreIdentity()
+					return value(...)
+				end
+			end
+			return value
+		end,
+		__newindex = function(_, key, value) module[key] = value end,
+	})
+end
 
--- Keep the original Roblox modules instead of wrapping their methods.
--- This avoids proxy/metatable side effects across different executors.
+router = withIdentity(router)
+cd = withIdentity(cd)
+Router = withIdentity(Router)
+ClientData = withIdentity(ClientData)
+restoreIdentity()
 
 
 local plr = Players.LocalPlayer
@@ -154,8 +148,59 @@ local function ensureTradeLicenseInHotbar()
 	return true, "assigned"
 end
 
-do -- Cubix startup block
+local function ensureTradeLicense()
+	local setId = setthreadidentity or set_thread_identity or setidentity
+		or (syn and syn.set_thread_identity)
+
+	-- TradeLicenseHelper needs game-level identity to load
+	local loadOk, License = pcall(function()
+		if type(setId) == "function" then pcall(setId, 2) end
+		return Fsys("TradeLicenseHelper")
+	end)
 	restoreIdentity()
+
+	if not loadOk or type(License) ~= "table" then
+		warn("[Cubix] Could not load TradeLicenseHelper:", tostring(License))
+		return false, "helper_unavailable"
+	end
+
+	local hasOk, hasLicense = pcall(function()
+		return License.player_has_trade_license(plr)
+	end)
+	if hasOk and hasLicense then
+		print("[Cubix] Trade License already owned; skipping quiz.")
+		return true, "already_owned"
+	end
+
+	local ok, err = pcall(function()
+		Router.get("TradeAPI/BeginQuiz"):FireServer()
+
+		for i = 1, 3 do
+			local quiz
+			local started = tick()
+			repeat
+				task.wait()
+				quiz = ClientData.get("trade_license_quiz_manager")
+			until (quiz and quiz.question_index == i) or tick() - started > 10
+
+			if not (quiz and quiz.question_index == i) then
+				error("Timed out waiting for question " .. i)
+			end
+
+			Router.get("TradeAPI/AnswerQuizQuestion"):FireServer(quiz.quiz[i].answer)
+		end
+	end)
+
+	if not ok then
+		warn("[Cubix] Trade License quiz failed:", tostring(err))
+		return false, tostring(err)
+	end
+
+	print("[Cubix] Trade License quiz completed.")
+	return true, "completed"
+end
+
+local function loadMain()
 	local fetchOk, rayfieldSource = pcall(function()
 		return game:HttpGet("https://sirius.menu/rayfield")
 	end)
@@ -166,33 +211,11 @@ do -- Cubix startup block
 	if not rayfieldChunk then
 		error("Failed to compile Rayfield: " .. tostring(compileError))
 	end
-	-- Delta compatibility: Rayfield optionally uses cloneref(service). Some Delta
-	-- builds expose cloneref but reject valid service references. Temporarily disable
-	-- that optional optimization while Rayfield initializes so it uses game:GetService()
-	-- references directly. Restore the executor function immediately afterward.
-	local sharedEnv = (type(getgenv) == "function" and getgenv()) or _G
-	local originalCloneRef = sharedEnv and sharedEnv.cloneref
-	local cloneRefWasDisabled = false
-	if sharedEnv and type(originalCloneRef) == "function" then
-		local disabledOk = pcall(function()
-			sharedEnv.cloneref = nil
-		end)
-		cloneRefWasDisabled = disabledOk
-	end
-
 	local runOk, Rayfield = pcall(rayfieldChunk)
-
-	if cloneRefWasDisabled then
-		pcall(function()
-			sharedEnv.cloneref = originalCloneRef
-		end)
-	end
-
 	if not runOk or not Rayfield then
 		error("Failed to initialize Rayfield: " .. tostring(Rayfield))
 	end
 
-	restoreIdentity()
 	local Window = Rayfield:CreateWindow({
 		Name = "Cubix . House Cloner ",
 		LoadingTitle = "Cubix",
@@ -203,7 +226,8 @@ do -- Cubix startup block
 		DisableBuildWarnings = true,
 		ConfigurationSaving = {
 			Enabled = type(writefile) == "function" and type(readfile) == "function" and type(isfolder) == "function",
-			FileName = "CubixAutoPasteV3",
+			FolderName = "Cubix",
+			FileName = "HouseCloner",
 		},
 		Discord = {
 			Enabled = false,
@@ -212,8 +236,10 @@ do -- Cubix startup block
 		},
 	})
 
-	-- Keep UI creation compatible without forcing an executor thread identity.
-	-- Fall back to a label without an icon if the icon lookup fails.
+	-- [Cubix fix] Some mobile executors drop the thread identity after game code
+	-- runs, which makes Rayfield fail with "lacking capability Plugin".
+	-- Re-assert identity before every UI creation call, and fall back to a
+	-- label without an icon if the icon lookup is what fails.
 	restoreIdentity()
 
 	local rawCreateTab = Window.CreateTab
@@ -234,6 +260,8 @@ do -- Cubix startup block
 		local rawCreateDropdown = tab.CreateDropdown
 		tab.CreateDropdown = function(tabSelf, ...)
 			restoreIdentity()
+			local dropdownSettings = (...)
+			local isMulti = type(dropdownSettings) == "table" and dropdownSettings.MultipleOptions == true
 			local dropdown = rawCreateDropdown(tabSelf, ...)
 			if type(dropdown) == "table" then
 				for _, method in ipairs({ "Refresh", "Set" }) do
@@ -241,6 +269,12 @@ do -- Cubix startup block
 					if type(rawMethod) == "function" then
 						dropdown[method] = function(self, ...)
 							restoreIdentity()
+							if method == "Set" and not isMulti then
+								-- Rayfield calls Set({}) on load when nothing was saved; that would crash the label
+								local value = (...)
+								local first = type(value) == "table" and value[1] or value
+								if first == nil or first == "" then return true end
+							end
 							local ok, err = pcall(rawMethod, self, ...)
 							if not ok then
 								warn("[Cubix] Dropdown:" .. method .. " failed: " .. tostring(err))
@@ -285,135 +319,142 @@ do -- Cubix startup block
 	local BuyerTab = Window:CreateTab("House Buyer", "shopping-bag")
 	local TradeTab = Window:CreateTab("Trading", "repeat")
 
-	Manager:CreateSection("Scan Information")
-	local furniture_label = Manager:CreateLabel("House Furniture: 0 ($0)", "armchair")
-	local textures_label = Manager:CreateLabel("House Textures: 0 ($0)", "grid-2x2")
-	local ambiance_label = Manager:CreateLabel("House Ambiance: No", "sun")
-	local type_label = Manager:CreateLabel("House Type: -", "home")
+	-- Shared UI helpers are forward-declared; their private locals live inside do/end
+	-- so loadMain stays under Lua's 200-local limit.
+	local setscaninfo, updatestatus, updateprog, updateitem
+	do
+		Manager:CreateSection("Scan Information")
+		local furniture_label = Manager:CreateLabel("House Furniture: 0 ($0)", "armchair")
+		local textures_label = Manager:CreateLabel("House Textures: 0 ($0)", "grid-2x2")
+		local ambiance_label = Manager:CreateLabel("House Ambiance: No", "sun")
+		local type_label = Manager:CreateLabel("House Type: -", "home")
 
-	local scanInfoGui
-	local scanInfoFrame
-	local scanInfoLabels = {}
-	local scanInfoVisible = false
-	local scanInfoValues = { 0, 0, 0, 0, "No", "-" }
+		local scanInfoGui
+		local scanInfoFrame
+		local scanInfoLabels = {}
+		local scanInfoVisible = false
+		local scanInfoValues = { 0, 0, 0, 0, "No", "-" }
 
-	local function getScanInfoParent()
-		return plr:WaitForChild("PlayerGui")
-	end
-
-	local function createScanInfoGui()
-		if scanInfoGui then return end
-
-		scanInfoGui = Instance.new("ScreenGui")
-		scanInfoGui.Name = "CubixScanInformation"
-		scanInfoGui.ResetOnSpawn = false
-		scanInfoGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-		scanInfoGui.Enabled = scanInfoVisible
-		scanInfoGui.Parent = getScanInfoParent()
-
-		scanInfoFrame = Instance.new("Frame")
-		scanInfoFrame.Name = "ScanInformation"
-		scanInfoFrame.Position = UDim2.new(0, 20, 0, 100)
-		scanInfoFrame.Size = UDim2.new(0, 260, 0, 150)
-		scanInfoFrame.BackgroundColor3 = Color3.fromRGB(28, 28, 38)
-		scanInfoFrame.BackgroundTransparency = 0.1
-		scanInfoFrame.BorderSizePixel = 0
-		scanInfoFrame.Parent = scanInfoGui
-
-		local corner = Instance.new("UICorner")
-		corner.CornerRadius = UDim.new(0, 8)
-		corner.Parent = scanInfoFrame
-
-		local title = Instance.new("TextLabel")
-		title.Name = "Title"
-		title.Size = UDim2.new(1, -20, 0, 28)
-		title.Position = UDim2.new(0, 10, 0, 8)
-		title.BackgroundTransparency = 1
-		title.Font = Enum.Font.GothamBold
-		title.Text = "House Scan Information"
-		title.TextColor3 = Color3.fromRGB(255, 255, 255)
-		title.TextSize = 16
-		title.TextXAlignment = Enum.TextXAlignment.Left
-		title.Parent = scanInfoFrame
-
-		local entries = {
-			{ name = "Furniture",  y = 40 },
-			{ name = "Textures",   y = 62 },
-			{ name = "Ambiance",   y = 84 },
-			{ name = "House Type", y = 106 },
-		}
-		for _, entry in ipairs(entries) do
-			local label = Instance.new("TextLabel")
-			label.Name = entry.name:gsub("%s", "")
-			label.Size = UDim2.new(1, -20, 0, 20)
-			label.Position = UDim2.new(0, 10, 0, entry.y)
-			label.BackgroundTransparency = 1
-			label.Font = Enum.Font.Gotham
-			label.TextColor3 = Color3.fromRGB(225, 225, 235)
-			label.TextSize = 13
-			label.TextXAlignment = Enum.TextXAlignment.Left
-			label.Parent = scanInfoFrame
-			scanInfoLabels[entry.name] = label
+		local function getScanInfoParent()
+			return plr:WaitForChild("PlayerGui")
 		end
-	end
 
-	local function updateScanInfoGui(f_count, f_cost, t_count, t_cost, amb, typ)
-		if not scanInfoGui then return end
-		scanInfoLabels.Furniture.Text = "Furniture: " .. f_count .. " ($" .. f_cost .. ")"
-		scanInfoLabels.Textures.Text = "Textures: " .. t_count .. " ($" .. t_cost .. ")"
-		scanInfoLabels.Ambiance.Text = "Ambiance: " .. amb
-		scanInfoLabels["House Type"].Text = "House Type: " .. typ
-	end
+		local function createScanInfoGui()
+			if scanInfoGui then return end
 
-	Manager:CreateSection("Process Status")
-	local status_label = Manager:CreateLabel("Building Status: Idle", "activity")
-	local prog_label = Manager:CreateLabel("Building Prog: -", "trending-up")
-	local item_label = Manager:CreateLabel("Items: -", "box")
+			scanInfoGui = Instance.new("ScreenGui")
+			scanInfoGui.Name = "CubixScanInformation"
+			scanInfoGui.ResetOnSpawn = false
+			scanInfoGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+			scanInfoGui.Enabled = scanInfoVisible
+			scanInfoGui.Parent = getScanInfoParent()
 
-	local function setscaninfo(f_count, f_cost, t_count, t_cost, amb, typ)
-		scanInfoValues = { f_count, f_cost, t_count, t_cost, amb, typ }
-		updateScanInfoGui(f_count, f_cost, t_count, t_cost, amb, typ)
-		pcall(function()
-			furniture_label:Set("House Furniture: " .. f_count .. " ($" .. f_cost .. ")")
-			textures_label:Set("House Textures: " .. t_count .. " ($" .. t_cost .. ")")
-			ambiance_label:Set("House Ambiance: " .. amb)
-			type_label:Set("House Type: " .. typ)
-		end)
-	end
+			scanInfoFrame = Instance.new("Frame")
+			scanInfoFrame.Name = "ScanInformation"
+			scanInfoFrame.Position = UDim2.new(0, 20, 0, 100)
+			scanInfoFrame.Size = UDim2.new(0, 260, 0, 150)
+			scanInfoFrame.BackgroundColor3 = Color3.fromRGB(28, 28, 38)
+			scanInfoFrame.BackgroundTransparency = 0.1
+			scanInfoFrame.BorderSizePixel = 0
+			scanInfoFrame.Parent = scanInfoGui
 
-	Manager:CreateToggle({
-		Name = "Show Scan Information Overlay",
-		CurrentValue = false,
-		Flag = "ShowScanInformationOverlay",
-		Callback = function(value)
-			scanInfoVisible = value
-			createScanInfoGui()
-			scanInfoGui.Enabled = value
-			if value then
-				updateScanInfoGui(table.unpack(scanInfoValues))
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0, 8)
+			corner.Parent = scanInfoFrame
+
+			local title = Instance.new("TextLabel")
+			title.Name = "Title"
+			title.Size = UDim2.new(1, -20, 0, 28)
+			title.Position = UDim2.new(0, 10, 0, 8)
+			title.BackgroundTransparency = 1
+			title.Font = Enum.Font.GothamBold
+			title.Text = "House Scan Information"
+			title.TextColor3 = Color3.fromRGB(255, 255, 255)
+			title.TextSize = 16
+			title.TextXAlignment = Enum.TextXAlignment.Left
+			title.Parent = scanInfoFrame
+
+			local entries = {
+				{ name = "Furniture",  y = 40 },
+				{ name = "Textures",   y = 62 },
+				{ name = "Ambiance",   y = 84 },
+				{ name = "House Type", y = 106 },
+			}
+			for _, entry in ipairs(entries) do
+				local label = Instance.new("TextLabel")
+				label.Name = entry.name:gsub("%s", "")
+				label.Size = UDim2.new(1, -20, 0, 20)
+				label.Position = UDim2.new(0, 10, 0, entry.y)
+				label.BackgroundTransparency = 1
+				label.Font = Enum.Font.Gotham
+				label.TextColor3 = Color3.fromRGB(225, 225, 235)
+				label.TextSize = 13
+				label.TextXAlignment = Enum.TextXAlignment.Left
+				label.Parent = scanInfoFrame
+				scanInfoLabels[entry.name] = label
 			end
-		end,
-	})
+		end
 
-	local function updatestatus(s)
-		pcall(function()
-			status_label:Set("Building Status: " .. s)
-		end)
-	end
-	local function updateprog(p)
-		pcall(function()
-			prog_label:Set("Building Prog: " .. p)
-		end)
-	end
-	local function updateitem(i)
-		pcall(function()
-			item_label:Set("Items: " .. i)
-		end)
-	end
+		local function updateScanInfoGui(f_count, f_cost, t_count, t_cost, amb, typ)
+			if not scanInfoGui then return end
+			scanInfoLabels.Furniture.Text = "Furniture: " .. f_count .. " ($" .. f_cost .. ")"
+			scanInfoLabels.Textures.Text = "Textures: " .. t_count .. " ($" .. t_cost .. ")"
+			scanInfoLabels.Ambiance.Text = "Ambiance: " .. amb
+			scanInfoLabels["House Type"].Text = "House Type: " .. typ
+		end
 
-	updatestatus("Idle")
-	updateprog("-")
-	updateitem("-")
+		Manager:CreateSection("Process Status")
+		local status_label = Manager:CreateLabel("Building Status: Idle", "activity")
+		local prog_label = Manager:CreateLabel("Building Prog: -", "trending-up")
+		local item_label = Manager:CreateLabel("Items: -", "box")
+
+		function setscaninfo(f_count, f_cost, t_count, t_cost, amb, typ)
+			scanInfoValues = { f_count, f_cost, t_count, t_cost, amb, typ }
+			updateScanInfoGui(f_count, f_cost, t_count, t_cost, amb, typ)
+			pcall(function()
+				furniture_label:Set("House Furniture: " .. f_count .. " ($" .. f_cost .. ")")
+				textures_label:Set("House Textures: " .. t_count .. " ($" .. t_cost .. ")")
+				ambiance_label:Set("House Ambiance: " .. amb)
+				type_label:Set("House Type: " .. typ)
+			end)
+		end
+
+		Manager:CreateToggle({
+			Name = "Show Scan Information Overlay",
+			CurrentValue = false,
+			Flag = "ShowScanInformationOverlay",
+			Callback = function(value)
+				scanInfoVisible = value
+				createScanInfoGui()
+				scanInfoGui.Enabled = value
+				if value then
+					updateScanInfoGui(table.unpack(scanInfoValues))
+				end
+			end,
+		})
+
+		function updatestatus(s)
+			pcall(function()
+				status_label:Set("Building Status: " .. s)
+			end)
+		end
+
+		function updateprog(p)
+			pcall(function()
+				prog_label:Set("Building Prog: " .. p)
+			end)
+		end
+
+		function updateitem(i)
+			pcall(function()
+				item_label:Set("Items: " .. i)
+			end)
+		end
+
+		updatestatus("Idle")
+		updateprog("-")
+		updateitem("-")
+	end
 
 	local ownedHouseList = {}
 	local ownedHouseMap = {}
@@ -421,6 +462,7 @@ do -- Cubix startup block
 	local ownedHouseTypeMap = {}
 	local ownedDropdown
 	local tradeDropdown
+	local syncTradeDropdown
 	local autoPasteDropdown
 	local autoPasteSelections = {}
 	local pendingAutoPasteTargetIds = {}
@@ -542,6 +584,7 @@ do -- Cubix startup block
 		end
 		if tradeDropdown then
 			pcall(function() tradeDropdown:Refresh(ownedHouseList, true) end)
+			if syncTradeDropdown then syncTradeDropdown() end
 		end
 		if autoPasteDropdown then
 			autoPasteApplyingSavedTargets = true
@@ -613,9 +656,8 @@ do -- Cubix startup block
 	local houseFSPath = "HouseFS"
 	local houseSettingsPath = houseFSPath .. "/settings"
 	local houseFilesPath = houseFSPath .. "/Houses"
-	local autoPasteConfigPath = houseSettingsPath .. "/autopaste.json"
 
-	local queueDataFolder = houseSettingsPath .. "/queue_data"
+	-- Internal state files (not settings). Settings are saved by Rayfield's config system.
 	local pasteHistoryPath = houseSettingsPath .. "/paste_history.json"
 	local freshPurchasesPath = houseSettingsPath .. "/fresh_purchases.json"
 	local freshPurchases = {}
@@ -653,11 +695,12 @@ do -- Cubix startup block
 		local key = tostring(houseId)
 		return pasteHistory[key] ~= nil and freshPurchases[key] == nil
 	end
-	local function recordPasteSuccess(houseId, houseName, sourceName)
+	local function recordPasteSuccess(houseId, houseName, sourceName, fileName)
 		pasteHistory[tostring(houseId)] = {
 			house_id = tostring(houseId),
 			name = tostring(houseName),
 			source = tostring(sourceName or "Loaded House"),
+			file = tostring(fileName or sourceName or "Loaded House"),
 			timestamp = os.time()
 		}
 		saveHistory()
@@ -670,13 +713,6 @@ do -- Cubix startup block
 		local n = 0
 		for _ in pairs((houseData and houseData.furniture) or {}) do n += 1 end
 		return n
-	end
-	local function queueDataPath(id)
-		return queueDataFolder .. "/" .. tostring(id) .. ".json"
-	end
-	local function ensureQueueEntryId(entry)
-		if not entry.queueId then entry.queueId = HttpService:GenerateGUID(false) end
-		return entry.queueId
 	end
 
 	pcall(function()
@@ -691,7 +727,6 @@ do -- Cubix startup block
 		if not isfolder(houseFilesPath) then
 			makefolder(houseFilesPath)
 		end
-		if not isfolder(queueDataFolder) then makefolder(queueDataFolder) end
 	end)
 
 	local function deserializeFileValue(value, context)
@@ -1387,196 +1422,110 @@ do -- Cubix startup block
 		return value
 	end
 
+	---------------------------------------------------------------------
+	-- Rayfield config integration
+	-- Rayfield saves every element that has a Flag. The queue is saved as
+	-- a small JSON list of source names in a flagged Input, and the house
+	-- data is re-read from HouseFS/Houses or Pastebin when the config loads.
+	---------------------------------------------------------------------
+	-- Hidden Rayfield flag (no UI element) that carries the queue list in the config file.
+	local queueFlag = { Type = "Input", CurrentValue = "" }
+	local queueSyncing = false
+	local queueRestoring = false
+	local lastQueueJson = nil
+
 	saveAutoPasteConfig = function()
-		local folderOk, folderErr = pcall(function()
-			if not isfolder(houseFSPath) then makefolder(houseFSPath) end
-			if not isfolder(houseSettingsPath) then makefolder(houseSettingsPath) end
-		end)
-		if not folderOk then
-			autoPasteSaveState.lastError = "Could not create settings folder: " .. tostring(folderErr)
-			return false, autoPasteSaveState.lastError
-		end
+		if queueRestoring then return false, "Queue is still restoring" end
+		if type(Rayfield.Flags) ~= "table" then return false, "Rayfield flags unavailable" end
 
-		local targetIds = {}
-		local targetIdSet = {}
-		for houseId in pairs(autoPasteSelections) do
-			local id = tostring(houseId)
-			if not targetIdSet[id] then
-				targetIdSet[id] = true
-				table.insert(targetIds, id)
-			end
-		end
-		for savedId in pairs(pendingAutoPasteTargetIds) do
-			local id = tostring(savedId)
-			if not targetIdSet[id] then
-				targetIdSet[id] = true
-				table.insert(targetIds, id)
-			end
-		end
-
-		local slimQueue = {}
-		local sourceIds = {}
+		local list = {}
 		for _, entry in ipairs(fileQueue) do
-			local id = ensureQueueEntryId(entry)
-			local sourceId = sourceIds[entry.houseData] or entry.dataId
-			if not sourceId then
-				sourceId = id
-				sourceIds[entry.houseData] = sourceId
-			end
-			entry.dataId = sourceId
-			local dataPath = queueDataPath(sourceId)
-			if not isfile(dataPath) then
-				local serialized = serializeAutoPasteValue(entry.houseData)
-				local ok, err = safeWriteJSON(dataPath, serialized)
-				if not ok then return false, "Could not save queue data: " .. tostring(err) end
-			end
-			table.insert(slimQueue, {
-				queueId = id,
-				dataId = sourceId,
-				filename = entry.filename,
-				sourceName = entry.sourceName
-			})
+			table.insert(list, { filename = entry.filename, sourceName = entry.sourceName })
 		end
-		local config = {
-			version = 4,
-			source = autoPasteSource,
-			pasteMode = autoPasteMode,
-			autoPasteKaliremEnabled = kaliremAP.enabled == true,
-			autoSelectedHouseIds = (function()
-				local ids = {}
-				for id in pairs(kaliremAP.autoSelected) do
-					table.insert(ids, tostring(id))
-				end
-				table.sort(ids)
-				return ids
-			end)(),
-			queueCopies = autoPasteQueueCopies,
-			pastebinValue = autoPastePastebinValue,
-			targetHouseIds = targetIds,
-			queue = slimQueue,
-			autoAcceptPlayer = selectedPlayer,
-			autoAcceptEnabled = autoTradeEnabled,
-			autoBuyQueuedHouses = false,
-		}
+		local ok, encoded = pcall(function() return HttpService:JSONEncode(list) end)
+		if not ok then return false, tostring(encoded) end
+		if encoded == lastQueueJson then return true, #fileQueue end
 
-		local ok, encoded = pcall(function() return HttpService:JSONEncode(config) end)
-		if not ok then
-			autoPasteSaveState.lastError = "Could not encode queue config: " .. tostring(encoded)
-			return false, autoPasteSaveState.lastError
+		queueFlag.CurrentValue = encoded
+
+		-- Some Rayfield builds don't expose SaveConfiguration. In that case re-Set a flagged
+		-- toggle to its own value: every Rayfield element saves the whole config when Set.
+		local saved = false
+		local fnOk, saveFn = pcall(function() return Rayfield.SaveConfiguration end)
+		if fnOk and type(saveFn) == "function" then
+			saved = pcall(saveFn, Rayfield)
 		end
-
-		local wrote, err = pcall(function() writefile(autoPasteConfigPath, encoded) end)
-		if not wrote then
-			autoPasteSaveState.lastError = "Could not save config: " .. tostring(err)
-			return false, autoPasteSaveState.lastError
+		if not saved and Pastetextures and type(Pastetextures.Set) == "function" then
+			saved = pcall(function() Pastetextures:Set(Pastetextures.CurrentValue ~= false) end)
 		end
+		if not saved then return false, "Could not trigger Rayfield save" end
 
-		autoPasteSaveState.lastError = nil
-		autoPasteSaveState.dirty = false
-		return true, #fileQueue, #targetIds
+		lastQueueJson = encoded
+		return true, #fileQueue
 	end
 
-	local function loadAutoPasteConfig()
-		if not isfile(autoPasteConfigPath) then
-			return false, "No saved Auto Paste config found"
-		end
+	local function restoreQueueFromSaved(json)
+		if queueRestoring or type(json) ~= "string" or json == "" then return end
+		local ok, list = pcall(function() return HttpService:JSONDecode(json) end)
+		if not ok or type(list) ~= "table" then return end
 
-		local readOk, content = pcall(function() return readfile(autoPasteConfigPath) end)
-		if not readOk then return false, "Could not read config: " .. tostring(content) end
-		local decodeOk, config = pcall(function() return HttpService:JSONDecode(content) end)
-		if not decodeOk or type(config) ~= "table" then return false, "Saved config is invalid" end
-
-		table.clear(fileQueue)
-		for _, entry in ipairs(config.queue or {}) do
-			if type(entry) == "table" then
-				local houseData = entry.houseData
-				if not houseData and entry.dataId then
-					houseData = safeReadJSON(queueDataPath(entry.dataId))
-				end
-				if type(houseData) == "table" then
-					table.insert(fileQueue, {
-						queueId = entry.queueId,
-						dataId = entry.dataId,
-						filename = tostring(entry.filename or entry.sourceName or "Queued House"),
-						sourceName = tostring(entry.sourceName or entry.filename or "Queued House"),
-						houseData = deserializeFileValue(houseData),
-					})
-				else
-					warn("[Cubix] Queue source data is missing: " .. tostring(entry.filename))
+		queueRestoring = true
+		task.spawn(function()
+			local cache = {}
+			table.clear(fileQueue)
+			for _, e in ipairs(list) do
+				if type(e) == "table" and e.sourceName then
+					local src = tostring(e.sourceName)
+					if cache[src] == nil then
+						local pasteId = src:match("^Pastebin_(.+)$")
+						local data
+						if pasteId then
+							data = loadHouseDataFromPastebin(pasteId)
+						else
+							data = loadHouseDataFromFile(src)
+						end
+						cache[src] = data or false
+					end
+					if cache[src] then
+						table.insert(fileQueue, {
+							filename = tostring(e.filename or src),
+							sourceName = src,
+							houseData = cache[src],
+						})
+					else
+						warn("[Cubix] Could not restore queue item: " .. src)
+					end
 				end
 			end
-		end
+			lastQueueJson = json
+			queueRestoring = false
+			rebuildQueueLabel()
+			setAPFileInfo()
+		end)
+	end
 
-		autoPasteSource = config.source == "filequeue" and "filequeue" or "loaded"
-		autoPasteMode = config.pasteMode == "slow" and "slow" or "fast"
-		kaliremAP.enabled = config.autoPasteKaliremEnabled == true
-		table.clear(kaliremAP.autoSelected)
-		for _, id in ipairs(config.autoSelectedHouseIds or {}) do
-			kaliremAP.autoSelected[tostring(id)] = true
-		end
-		autoPasteQueueCopies = math.clamp(math.floor(tonumber(config.queueCopies) or 1), 1, 50)
-		autoPastePastebinValue = tostring(config.pastebinValue or "")
-		selectedPlayer = type(config.autoAcceptPlayer) == "string" and config.autoAcceptPlayer or nil
-		autoTradeEnabled = config.autoAcceptEnabled == true
-		autoBuyQueuedEnabled = false
+	-- Rayfield calls :Set(value) on every flag during LoadConfiguration.
+	function queueFlag:Set(value)
+		self.CurrentValue = type(value) == "string" and value or ""
+		if queueSyncing or autoPasteConfigReady then return end
+		restoreQueueFromSaved(self.CurrentValue)
+	end
 
-		table.clear(autoPasteSelections)
-		table.clear(pendingAutoPasteTargetIds)
-		for _, savedId in ipairs(config.targetHouseIds or {}) do
-			pendingAutoPasteTargetIds[tostring(savedId)] = true
-		end
-		restorePendingAutoPasteTargets(false)
-
-		local missingTargets = 0
-		for _ in pairs(pendingAutoPasteTargetIds) do
-			missingTargets += 1
-		end
-
-		setAutoPasteSource(autoPasteSource)
-		if autoPasteDropdown then
-			autoPasteApplyingSavedTargets = true
-			pcall(function()
-				local selected = getAutoPasteTargetNames()
-				autoPasteDropdown:Refresh(ownedHouseList, true)
-				autoPasteDropdown:Set(selected)
-			end)
-			autoPasteApplyingSavedTargets = false
-		end
-		autoPasteApplyingSavedTargets = true
-		if PlayerDropdown then
-			pcall(function()
-				PlayerDropdown:Refresh(getPlayers())
-				PlayerDropdown:Set(selectedPlayer or "None")
-			end)
-		end
-		if autoAcceptToggle then
-			pcall(function() autoAcceptToggle:Set(autoTradeEnabled) end)
-		end
-		autoPasteApplyingSavedTargets = false
-		if autoBuyQueuedToggle then
-			pcall(function() autoBuyQueuedToggle:Set(autoBuyQueuedEnabled) end)
-		end
-		rebuildQueueLabel()
-		setAPFileInfo()
-		return true, #fileQueue, missingTargets
+	if type(Rayfield.Flags) == "table" then
+		Rayfield.Flags["AutoPasteQueueData"] = queueFlag
 	end
 
 	local function autoSaveAutoPasteConfig()
-		autoPasteSaveState.dirty = true
-		if not autoPasteConfigReady then return end
+		if not autoPasteConfigReady or queueRestoring then return end
 		if autoPasteSaveState.pending then return end
-
 		autoPasteSaveState.pending = true
 		task.delay(0.05, function()
 			autoPasteSaveState.pending = false
-			if not autoPasteConfigReady or not autoPasteSaveState.dirty then return end
-
-			local callOk, savedOk, saveErr = pcall(saveAutoPasteConfig)
-			if not callOk then
-				autoPasteSaveState.lastError = tostring(savedOk)
-				warn("[Cubix AutoSave] " .. autoPasteSaveState.lastError)
-			elseif not savedOk then
-				warn("[Cubix AutoSave] " .. tostring(saveErr))
+			local ok, saved, err = pcall(saveAutoPasteConfig)
+			if not ok then
+				warn("[Cubix Save] " .. tostring(saved))
+			elseif not saved then
+				warn("[Cubix Save] " .. tostring(err))
 			end
 		end)
 	end
@@ -1646,10 +1595,13 @@ do -- Cubix startup block
 	})
 
 	AutoPasteTab:CreateSection("File Queue")
+
 	AutoPasteTab:CreateInput({
 		Name = "Copies To Queue",
 		PlaceholderText = "1",
 		RemoveTextAfterFocusLost = false,
+		CurrentValue = "1",
+		Flag = "AutoPasteQueueCopies",
 		Callback = function(value)
 			local n = tonumber(value)
 			if n and n > 0 then
@@ -1767,6 +1719,8 @@ do -- Cubix startup block
 		Name = "Pastebin Link / ID",
 		PlaceholderText = "https://pastebin.com/xxxxxx or xxxxxx",
 		RemoveTextAfterFocusLost = false,
+		CurrentValue = "",
+		Flag = "AutoPastePastebinLink",
 		Callback = function(value)
 			autoPastePastebinValue = tostring(value or "")
 			autoSaveAutoPasteConfig()
@@ -1900,11 +1854,6 @@ do -- Cubix startup block
 			kaliremAP.refreshDropdown()
 		end
 
-		-- Persist automatically discovered targets as well as their IDs.
-		if changed and autoPasteConfigReady then
-			autoSaveAutoPasteConfig()
-		end
-
 		return added, available, changed
 	end
 
@@ -1928,12 +1877,7 @@ do -- Cubix startup block
 	function kaliremAP.setToggle(value, silent)
 		value = value == true
 		if kaliremAP.enabled == value and not kaliremAP.changing then
-			if value then
-				kaliremAP.selectAvailable()
-			end
-			if autoPasteConfigReady then
-				autoSaveAutoPasteConfig()
-			end
+			if value then kaliremAP.selectAvailable() end
 			return
 		end
 
@@ -1949,10 +1893,6 @@ do -- Cubix startup block
 			added = kaliremAP.selectAvailable(true)
 		else
 			kaliremAP.removeAutomatic()
-		end
-
-		if autoPasteConfigReady then
-			autoSaveAutoPasteConfig()
 		end
 
 		if not silent and autoPasteConfigReady then
@@ -2050,22 +1990,42 @@ do -- Cubix startup block
 		Callback = function(value) skipCompletedHouses = value == true end,
 	})
 	AutoPasteTab:CreateSection("Controls")
-	AutoPasteTab:CreateButton({
-		Name = "View Completed House History",
-		Callback = function()
-			local count = 0
-			for id, record in pairs(pasteHistory) do
-				count += 1
-				print("[Cubix History]", id, record.name, record.source, record.timestamp)
-			end
-			Rayfield:Notify({
-				Title = "Completed History",
-				Content = tostring(count) ..
-					" completed house ID(s). Details in console.",
-				Duration = 5
-			})
-		end,
-	})
+	do
+		AutoPasteTab:CreateButton({
+			Name = "Recently Completed Houses",
+			Callback = function()
+				local records = {}
+				for _, record in pairs(pasteHistory) do
+					if type(record) == "table" then table.insert(records, record) end
+				end
+				table.sort(records, function(a, b)
+					return (tonumber(a.timestamp) or 0) > (tonumber(b.timestamp) or 0)
+				end)
+
+				print("[Cubix Recent] ---- Recently Completed Houses (" .. #records .. ") ----")
+				for _, record in ipairs(records) do
+					local fileName = tostring(record.file or record.source or "Unknown"):gsub("%.json$", ""):gsub(
+					"%.txt$", ""):gsub("%.lua$", "")
+					print(tostring(record.name or record.house_id) .. " " .. fileName .. " done")
+				end
+				if #records == 0 then
+					print("[Cubix Recent] No completed houses yet.")
+				end
+			end,
+		})
+
+		AutoPasteTab:CreateButton({
+			Name = "Clear Completed Houses",
+			Callback = function()
+				local n = 0
+				for _ in pairs(pasteHistory) do n += 1 end
+				table.clear(pasteHistory)
+				saveHistory()
+				print("[Cubix Recent] Cleared " .. n .. " completed house(s).")
+				Rayfield:Notify({ Title = "Recently Completed", Content = "Cleared " .. n .. " completed house(s).", Duration = 3 })
+			end,
+		})
+	end
 
 	autoPasteStatus = AutoPasteTab:CreateLabel("Status: Idle", "activity")
 	autoPasteProgress = AutoPasteTab:CreateLabel("Progress: -", "trending-up")
@@ -2095,6 +2055,44 @@ do -- Cubix startup block
 			interiors.enter("housing", "MainDoor", { house_owner = Players.LocalPlayer })
 		end)
 		return ok, err
+	end
+
+	-- Pawify-style readiness gate: confirm the correct interior, subscribe when
+	-- needed, then allow a short server-settle period before furniture operations.
+	local function waitForHouseReady(targetId, timeout, safetyCheck)
+		timeout = timeout or 25
+		local function stopped()
+			return stopFlag or (safetyCheck and not safetyCheck())
+		end
+		local function currentInterior()
+			local ok, interior = pcall(function()
+				return ClientData.get("house_interior")
+			end)
+			if ok and type(interior) == "table" then return interior end
+			return nil
+		end
+		local interior = currentInterior()
+		if not (interior and tostring(interior.house_id) == tostring(targetId)) then
+			local api = ReplicatedStorage:FindFirstChild("API")
+			local subscribe = api and api:FindFirstChild("HousingAPI/SubscribeToHouse")
+			if subscribe then
+				pcall(function() subscribe:FireServer(Players.LocalPlayer) end)
+			end
+		end
+		local started = tick()
+		while tick() - started < timeout do
+			if stopped() then return false, "Stopped while waiting for house readiness" end
+			interior = currentInterior()
+			if interior and tostring(interior.house_id) == tostring(targetId) then
+				task.wait(0.25)
+				local confirmed = currentInterior()
+				if confirmed and tostring(confirmed.house_id) == tostring(targetId) then
+					return true, confirmed
+				end
+			end
+			task.wait(0.15)
+		end
+		return false, "Timed out waiting for the correct house interior to become ready"
 	end
 
 	function kaliremAP.loadHouseBeforeEntering(houseId, houseName, safetyCheck)
@@ -2166,10 +2164,13 @@ do -- Cubix startup block
 				table.insert(selectedNames, name)
 			end
 			table.sort(selectedNames)
+			-- Don't let our own refresh trigger the selection callback (it would re-save mid-update)
+			autoPasteApplyingSavedTargets = true
 			pcall(function()
 				autoPasteDropdown:Refresh(ownedHouseList, true)
 				autoPasteDropdown:Set(selectedNames)
 			end)
+			autoPasteApplyingSavedTargets = false
 		end
 		autoSaveAutoPasteConfig()
 	end
@@ -2270,7 +2271,7 @@ do -- Cubix startup block
 			"Preflight passed: " .. count .. " available furniture; skipped " .. skipped .. "; estimated $" .. cost
 	end
 
-	local function pasteIntoHouse(houseId, houseName, houseData, mode, expectedType)
+	local function pasteIntoHouse(houseId, houseName, houseData, mode, expectedType, fileLabel)
 		local mutationStarted = false
 		local safetyStopped = false
 
@@ -2374,6 +2375,19 @@ do -- Cubix startup block
 					.. ". Nothing was cleared or pasted."
 					.. (lastEnterErr and ("\n" .. tostring(lastEnterErr)) or ""),
 				Duration = 6,
+			})
+			exitCurrentHouse()
+			return false
+		end
+
+		setAPStatus("Waiting for house readiness")
+		local ready, readyResult = waitForHouseReady(houseId, 25, checkTargetName)
+		if not ready then
+			Rayfield:Notify({
+				Title = "Auto Paste",
+				Content = "House was not ready: " .. tostring(readyResult)
+					.. "\nNothing was cleared or pasted.",
+				Duration = 7,
 			})
 			exitCurrentHouse()
 			return false
@@ -2489,7 +2503,8 @@ do -- Cubix startup block
 			exitCurrentHouse()
 			return false
 		end
-		recordPasteSuccess(houseId, houseName, autoPasteSource == "filequeue" and "File Queue" or "Loaded House")
+		recordPasteSuccess(houseId, houseName, autoPasteSource == "filequeue" and "File Queue" or "Loaded House",
+			fileLabel)
 		deselectAutoPasteTarget(houseId)
 		autoSaveAutoPasteConfig()
 
@@ -2562,6 +2577,14 @@ do -- Cubix startup block
 				})
 			end
 
+			if queueRestoring then
+				return Rayfield:Notify({
+					Title = "Auto Paste",
+					Content = "Saved queue is still restoring.\nPlease wait a moment and try again.",
+					Duration = 4,
+				})
+			end
+
 			if autoPasteSource == "loaded" and not savedhouse then
 				return Rayfield:Notify({
 					Title = "Auto Paste",
@@ -2629,7 +2652,7 @@ do -- Cubix startup block
 							expectedType = getSavedHouseExactType(savedhouse)
 						end
 						setAPProg(i .. "/" .. total .. " - " .. houseName)
-						if pasteIntoHouse(houseId, houseName, savedhouse, autoPasteMode, expectedType) == true then
+						if pasteIntoHouse(houseId, houseName, savedhouse, autoPasteMode, expectedType, "Loaded House") == true then
 							Rayfield:Notify({ Title = "Auto Paste", Content = houseName .. " done", Duration = 2 })
 						end
 						task.wait(1)
@@ -2663,7 +2686,7 @@ do -- Cubix startup block
 							"/" .. totalFiles .. " - " .. fileEntry.filename .. " -> " .. houseName)
 
 						local pasteResult = pasteIntoHouse(matchedId, houseName, fileEntry.houseData, autoPasteMode,
-							fileType)
+							fileType, fileEntry.filename)
 						if pasteResult == true then
 							progressIndex += 1
 							usedHouseIds[matchedId] = true
@@ -2806,45 +2829,161 @@ do -- Cubix startup block
 		end
 	end
 
-	local function autoRenameNewHouse(before, timeout)
-		timeout = timeout or 8
-		local started = tick()
-		local newHouses = {}
-		repeat
-			table.clear(newHouses)
+		-- Pawify-inspired rename queue:
+		-- * one rename request at a time, spaced 13 seconds apart;
+		-- * reserve sequential names immediately so rapid purchases cannot collide;
+		-- * wait 25 seconds after a pass, then re-check and retry masked names up to 3 rounds.
+		local renameQueue = {}
+		local renameWanted = {}
+		local renameRunning = false
+		local renameLastAt = -math.huge
+		local renameNextNumber = nil
+		local RENAME_GAP = 13
+		local RENAME_VERIFY_WAIT = 25
+		local RENAME_RETRY_ROUNDS = 3
+
+		local function getNextKaliremNumber()
+			if renameNextNumber ~= nil then
+				return renameNextNumber
+			end
+
+			local highest = 0
 			for _, house in pairs(ClientData.get("house_manager") or {}) do
-				if not before[house.house_id] then
-					table.insert(newHouses, house)
+				local n = tonumber(string.match(tostring(house.name or ""), "^Kalirem (%d+)$")) or 0
+				if n > highest then highest = n end
+			end
+			renameNextNumber = highest
+			return highest
+		end
+
+		local function enqueueHouseRename(houseId, name)
+			renameWanted[houseId] = name
+			-- Prevent duplicate queue entries for the same house.
+			for _, entry in ipairs(renameQueue) do
+				if entry.houseId == houseId then
+					entry.name = name
+					return
 				end
 			end
-			if #newHouses > 0 then break end
-			task.wait(0.4)
-		until tick() - started >= timeout
-
-		if #newHouses == 0 then return 0 end
-
-		local maxNumber = 0
-		for _, house in pairs(ClientData.get("house_manager") or {}) do
-			local n = tonumber(string.match(tostring(house.name or ""), "^Kalirem (%d+)$")) or 0
-			if n > maxNumber then maxNumber = n end
+			table.insert(renameQueue, { houseId = houseId, name = name })
 		end
 
-		for _, house in ipairs(newHouses) do
-			-- Only purchase-confirmed new house IDs bypass old completion records.
-			markFreshPurchase(house.house_id)
-			maxNumber += 1
-			local newName = "Kalirem " .. maxNumber
-			local ok = pcall(function()
-				Router.get("HousingAPI/RenameHouse"):FireServer(house.house_id, newName)
+		local function runRenameQueue()
+			if renameRunning then return end
+			renameRunning = true
+
+			task.spawn(function()
+				while #renameQueue > 0 do
+					local entry = table.remove(renameQueue, 1)
+					local waitForGap = RENAME_GAP - (os.clock() - renameLastAt)
+					if waitForGap > 0 then
+						task.wait(waitForGap)
+					end
+
+					local current = getOwnedHouseById(entry.houseId)
+					if current then
+						local ok, err = pcall(function()
+							Router.get("HousingAPI/RenameHouse"):FireServer(entry.houseId, entry.name)
+						end)
+						renameLastAt = os.clock()
+						if ok then
+							print("[Cubix] Rename queued:", tostring(entry.houseId), entry.name)
+						else
+							warn("[Cubix] Rename request failed:", tostring(entry.houseId), tostring(err))
+						end
+					else
+						warn("[Cubix] Skipped rename; house is no longer owned:", tostring(entry.houseId))
+					end
+				end
+
+				-- Pawify's delayed verification avoids treating the immediate cached
+				-- name as final; Roblox may later replace a throttled name with #####.
+				task.wait(RENAME_VERIFY_WAIT)
+				for round = 1, RENAME_RETRY_ROUNDS do
+					local bad = {}
+					for _, house in pairs(ClientData.get("house_manager") or {}) do
+						local wanted = renameWanted[house.house_id]
+						if wanted and house.name ~= wanted then
+							table.insert(bad, house.house_id)
+						end
+					end
+
+					if #bad == 0 then
+						print("[Cubix] All queued house names verified.")
+						break
+					end
+
+					if round == RENAME_RETRY_ROUNDS then
+						warn("[Cubix] Rename verification ended with", #bad, "house(s) still masked or incorrect.")
+						break
+					end
+
+					warn("[Cubix] Rename verification round", round, "retrying", #bad, "house(s).")
+					for _, houseId in ipairs(bad) do
+						enqueueHouseRename(houseId, renameWanted[houseId])
+					end
+
+					while #renameQueue > 0 do
+						local entry = table.remove(renameQueue, 1)
+						local waitForGap = RENAME_GAP - (os.clock() - renameLastAt)
+						if waitForGap > 0 then task.wait(waitForGap) end
+
+						if getOwnedHouseById(entry.houseId) then
+							local ok, err = pcall(function()
+								Router.get("HousingAPI/RenameHouse"):FireServer(entry.houseId, entry.name)
+							end)
+							renameLastAt = os.clock()
+							if not ok then
+								warn("[Cubix] Rename retry failed:", tostring(entry.houseId), tostring(err))
+							end
+						end
+					end
+					task.wait(RENAME_VERIFY_WAIT)
+				end
+
+				renameRunning = false
+				-- A purchase may have queued another rename as verification ended.
+				if #renameQueue > 0 then
+					runRenameQueue()
+				end
 			end)
-			if ok then
-				Rayfield:Notify({ Title = "Rename", Content = newName, Duration = 2 })
-			else
-				warn("House was purchased but rename failed for:", house.house_id)
-			end
 		end
-		return #newHouses
-	end
+
+		local function autoRenameNewHouse(before, timeout)
+			timeout = timeout or 8
+			local started = tick()
+			local newHouses = {}
+			repeat
+				table.clear(newHouses)
+				for _, house in pairs(ClientData.get("house_manager") or {}) do
+					if house.house_id and not before[house.house_id] then
+						table.insert(newHouses, house)
+					end
+				end
+				if #newHouses > 0 then break end
+				task.wait(0.4)
+			until tick() - started >= timeout
+
+			if #newHouses == 0 then return 0 end
+
+			-- Stable ordering makes multi-house purchases receive predictable numbers.
+			table.sort(newHouses, function(a, b)
+				return tostring(a.house_id) < tostring(b.house_id)
+			end)
+
+			getNextKaliremNumber()
+			for _, house in ipairs(newHouses) do
+				-- Only purchase-confirmed new house IDs bypass old completion records.
+				markFreshPurchase(house.house_id)
+				renameNextNumber += 1
+				local newName = "Kalirem " .. tostring(renameNextNumber)
+				enqueueHouseRename(house.house_id, newName)
+				Rayfield:Notify({ Title = "Rename queued", Content = newName, Duration = 2 })
+			end
+
+			runRenameQueue()
+			return #newHouses
+		end
 
 	local function buyOneHouse(kind)
 		local before = captureOwnedHouseIds()
@@ -3119,170 +3258,7 @@ do -- Cubix startup block
 	local tradeSelections = {}
 	local lastTradeCount = -1
 
-	do
-		-- Only disables NormalDialog and Backing.
-		local playerGui = plr:WaitForChild("PlayerGui")
-		local active = false
-		local popupConnections = {}
-		local trackedTargets = {}
-		local updating = false
-
-		local targetNames = { "NormalDialog", "Backing" }
-
-		local function disconnectConnection(connection)
-			if connection then
-				pcall(function()
-					connection:Disconnect()
-				end)
-			end
-		end
-
-		local function restoreTargets()
-			for instance, state in pairs(trackedTargets) do
-				disconnectConnection(state.connection)
-
-				if instance and instance.Parent and state.originalVisible ~= nil then
-					pcall(function()
-						instance.Visible = state.originalVisible
-					end)
-				end
-
-				trackedTargets[instance] = nil
-			end
-		end
-
-		local function disconnectPopupConnections()
-			for _, connection in ipairs(popupConnections) do
-				disconnectConnection(connection)
-			end
-			table.clear(popupConnections)
-		end
-
-		local function getDialogTargets()
-			local dialogApp = playerGui:FindFirstChild("DialogApp")
-			local dialog = dialogApp and dialogApp:FindFirstChild("Dialog")
-
-			if not dialog then
-				return {}
-			end
-
-			local targets = {}
-
-			for _, name in ipairs(targetNames) do
-				local target = dialog:FindFirstChild(name)
-
-				if target and target:IsA("GuiObject") then
-					targets[name] = target
-				end
-			end
-
-			return targets
-		end
-
-		local function scanAndHideTargets()
-			if not active then return end
-
-			local targets = getDialogTargets()
-
-			for _, name in ipairs(targetNames) do
-				local target = targets[name]
-
-				if target and not trackedTargets[target] then
-					local state = {
-						originalVisible = target.Visible,
-						connection = nil,
-					}
-
-					trackedTargets[target] = state
-
-					state.connection = target:GetPropertyChangedSignal("Visible"):Connect(function()
-						if active and not updating and target.Visible then
-							updating = true
-							pcall(function()
-								target.Visible = false
-							end)
-							updating = false
-						end
-					end)
-				end
-
-				if target and target.Visible then
-					updating = true
-					pcall(function()
-						target.Visible = false
-					end)
-					updating = false
-				end
-			end
-		end
-
-		local function setPopupDisabled(value)
-			active = value == true
-			disconnectPopupConnections()
-
-			if not active then
-				restoreTargets()
-				return
-			end
-
-			table.insert(popupConnections, playerGui.DescendantAdded:Connect(function(obj)
-				if obj.Name == "DialogApp"
-					or obj.Name == "Dialog"
-					or obj.Name == "NormalDialog"
-					or obj.Name == "Backing" then
-					task.defer(scanAndHideTargets)
-				end
-			end))
-
-			scanAndHideTargets()
-		end
-
-		local env = (getgenv and getgenv()) or _G
-
-		if type(env.__CubixStopTradePopupHiding) == "function" then
-			pcall(env.__CubixStopTradePopupHiding)
-		end
-
-		env.__CubixStopTradePopupHiding = function()
-			env.__CubixPopupStartupToken = (env.__CubixPopupStartupToken or 0) + 1
-			setPopupDisabled(false)
-		end
-
-		TradeTab:CreateToggle({
-			Name = "Disable Trade Popups",
-			CurrentValue = false,
-			Flag = "CubixDisableTradePopupsDialogOnlyV5",
-			Callback = setPopupDisabled,
-		})
-
-		-- Wait for the UI without hiding the parent DialogApp.
-		env.__CubixPopupStartupToken = (env.__CubixPopupStartupToken or 0) + 1
-		local myToken = env.__CubixPopupStartupToken
-
-		task.spawn(function()
-			local character = plr.Character or plr.CharacterAdded:Wait()
-
-			if not character:WaitForChild("Humanoid", 30)
-				or not character:WaitForChild("HumanoidRootPart", 30) then
-				warn("[Cubix Popup] Character not ready")
-				return
-			end
-
-			local dialogApp = playerGui:WaitForChild("DialogApp", 40)
-			local dialog = dialogApp and dialogApp:WaitForChild("Dialog", 30)
-
-			if not dialog then
-				warn("[Cubix Popup] Dialog path not ready")
-				return
-			end
-
-			task.wait(2)
-
-			if env.__CubixPopupStartupToken ~= myToken then return end
-
-			print("[Cubix Popup] Enabled")
-		end)
-	end
+	local tradeApplying = false
 
 	tradeDropdown = TradeTab:CreateDropdown({
 		Name = "Select Houses To Trade",
@@ -3291,6 +3267,7 @@ do -- Cubix startup block
 		MultipleOptions = true,
 		Flag = "TradeHouseTargets",
 		Callback = function(opts)
+			if tradeApplying then return end
 			table.clear(tradeSelections)
 			for _, name in ipairs(opts or {}) do
 				local id = ownedHouseMap[name]
@@ -3304,6 +3281,31 @@ do -- Cubix startup block
 			end
 		end,
 	})
+
+	-- Make the dropdown show exactly what is still queued (drops traded / sold / failed houses)
+	syncTradeDropdown = function()
+		if not tradeDropdown then return end
+		local names = {}
+		for id in pairs(tradeSelections) do
+			local label = ownedHouseLabelById[id]
+			if label then
+				tradeSelections[id] = label
+				table.insert(names, label)
+			else
+				tradeSelections[id] = nil
+			end
+		end
+		table.sort(names)
+		lastTradeCount = #names
+		tradeApplying = true
+		pcall(function() tradeDropdown:Set(names) end)
+		tradeApplying = false
+	end
+
+	local function removeTradeSelection(id)
+		tradeSelections[id] = nil
+		syncTradeDropdown()
+	end
 
 	local function processTrade()
 		if tradingRunning then return end
@@ -3354,7 +3356,7 @@ do -- Cubix startup block
 
 				if not spawnSuccess then
 					Rayfield:Notify({ Title = "Trading", Content = "Failed to spawn " .. name .. " ❌; skipped", Duration = 4 })
-					tradeSelections[id] = nil
+					removeTradeSelection(id)
 					task.wait(1)
 					continue
 				end
@@ -3373,7 +3375,7 @@ do -- Cubix startup block
 
 				if not listSuccess then
 					Rayfield:Notify({ Title = "Trading", Content = "Failed to list " .. name .. " ❌; skipped", Duration = 4 })
-					tradeSelections[id] = nil
+					removeTradeSelection(id)
 					task.wait(1)
 					continue
 				end
@@ -3385,10 +3387,10 @@ do -- Cubix startup block
 						Duration = 3
 					})
 
-					tradeSelections[id] = nil
+					removeTradeSelection(id)
 				else
 					Rayfield:Notify({ Title = "Trading", Content = name .. " timeout ❌; removed from queue", Duration = 4 })
-					tradeSelections[id] = nil
+					removeTradeSelection(id)
 				end
 
 				task.wait(1)
@@ -3671,6 +3673,7 @@ do -- Cubix startup block
 					tradeDropdown:Refresh(ownedHouseList, true)
 				end
 			end)
+			syncTradeDropdown()
 			Rayfield:Notify({ Title = "Trading", Content = "Queue cleared & stopped 🛑" })
 		end,
 	})
@@ -3725,6 +3728,8 @@ do -- Cubix startup block
 		Name = "Batch Size (items per batch)",
 		PlaceholderText = "10",
 		RemoveTextAfterFocusLost = false,
+		CurrentValue = "10",
+		Flag = "SlowBatchSize",
 		Callback = function(value)
 			batch_size = math.clamp(math.floor(tonumber(value) or 10), 1, 100)
 		end,
@@ -3734,6 +3739,8 @@ do -- Cubix startup block
 		Name = "Delay (seconds between batches)",
 		PlaceholderText = "1",
 		RemoveTextAfterFocusLost = false,
+		CurrentValue = "1",
+		Flag = "SlowDelaySeconds",
 		Callback = function(value)
 			delay_seconds = math.clamp(tonumber(value) or 1, 0.05, 10)
 		end,
@@ -4742,7 +4749,15 @@ do -- Cubix startup block
 		manualPasteRunning = true
 		task.spawn(function()
 			local ok, result = pcall(function()
-				Rayfield:Notify({ Title = "Loading", Content = "Clearing house", Duration = 3, Image = "loader" })
+				local current = cd.get("house_interior")
+				local targetId = current and current.house_id
+				if not targetId then error("Could not identify the current house") end
+				updatestatus("Waiting for House")
+				Rayfield:Notify({ Title = "Loading", Content = "Waiting for house to be ready...", Duration = 3, Image = "loader" })
+				local ready, readyResult = waitForHouseReady(targetId, 25)
+				if not ready then error(readyResult or "House did not become ready") end
+				if stopFlag then return false end
+				Rayfield:Notify({ Title = "Loading", Content = "House ready — clearing furniture", Duration = 3, Image = "loader" })
 				updatestatus("Clearing House")
 				local cleared, clearErr = clearCurrentHouseFurniture(15)
 				if not cleared then
@@ -4873,12 +4888,12 @@ do -- Cubix startup block
 		return t
 	end
 
+	-- No Flag here: the "Type Player Name" input below stores the name via Rayfield config.
 	PlayerDropdown = Tab:CreateDropdown({
 		Name = "Select Player",
 		Options = getPlayers(),
 		CurrentOption = "None",
 		MultipleOptions = false,
-		Flag = "AutoAcceptPlayer",
 		Callback = function(option)
 			if autoPasteApplyingSavedTargets then return end
 			local value = (typeof(option) == "table") and option[1] or option
@@ -4905,6 +4920,8 @@ do -- Cubix startup block
 		Name = "Type Player Name",
 		PlaceholderText = "Enter username...",
 		RemoveTextAfterFocusLost = false,
+		CurrentValue = "",
+		Flag = "AutoAcceptPlayerName",
 		Callback = function(text)
 			if text ~= "" then
 				selectedPlayer = text
@@ -4912,7 +4929,9 @@ do -- Cubix startup block
 				Rayfield:Notify({ Title = "Player Set", Content = "Now accepting: " .. text, Duration = 3 })
 			else
 				selectedPlayer = nil
-				PlayerDropdown:Set("None")
+				autoPasteApplyingSavedTargets = true
+				pcall(function() PlayerDropdown:Set("None") end)
+				autoPasteApplyingSavedTargets = false
 				autoSaveAutoPasteConfig()
 			end
 		end,
@@ -4949,7 +4968,7 @@ do -- Cubix startup block
 					pcall(function() remote:InvokeServer(player, true) end)
 					pcall(function() remote:FireServer(true) end)
 				end)
-				task.wait(0.5)
+				task.wait()
 			end
 
 			for _ = 1, 8 do
@@ -4960,7 +4979,7 @@ do -- Cubix startup block
 					pcall(function() remote:FireServer() end)
 					pcall(function() remote:InvokeServer() end)
 				end)
-				task.wait(0.75)
+				task.wait()
 			end
 
 			for _ = 1, 32 do
@@ -4971,7 +4990,7 @@ do -- Cubix startup block
 					pcall(function() remote:FireServer() end)
 					pcall(function() remote:InvokeServer() end)
 				end)
-				task.wait(0.75)
+				task.wait()
 			end
 
 			if activeAcceptedTradeAt == acceptedAt then
@@ -4980,28 +4999,45 @@ do -- Cubix startup block
 		end)
 	end
 
+	local autoDeclineOthers = false
+
+	local function declineTradeRequest(player)
+		pcall(function()
+			local remote = router.get("TradeAPI/AcceptOrDeclineTradeRequest")
+			if not remote then return end
+			pcall(function() remote:FireServer(player, false) end)
+			pcall(function() remote:InvokeServer(player, false) end)
+		end)
+	end
+
 	TradeRequestEvent.OnClientEvent:Connect(function(...)
-		if not autoTradeEnabled then return end
-
 		local args = { ... }
-		local player = nil
-		local selected = selectedPlayer and resolvePlayer(selectedPlayer) or nil
+		local hasSelected = selectedPlayer ~= nil and selectedPlayer ~= ""
+		local selected = hasSelected and resolvePlayer(selectedPlayer) or nil
 
+		-- Find who sent the request, and whether it is the selected player
+		local requester = nil
+		local matchedSelected = nil
 		for _, arg in ipairs(args) do
 			local candidate = resolvePlayer(arg)
 			if candidate and candidate ~= Players.LocalPlayer then
-				if selectedPlayer and selectedPlayer ~= "" then
-					if selected and candidate.UserId == selected.UserId then
-						player = candidate
-						break
-					end
-				else
-					player = candidate
+				requester = requester or candidate
+				if selected and candidate.UserId == selected.UserId then
+					matchedSelected = candidate
 					break
 				end
 			end
 		end
 
+		-- Auto decline anyone who is not the selected player
+		if autoDeclineOthers and hasSelected and requester and not matchedSelected then
+			declineTradeRequest(requester)
+			return
+		end
+
+		if not autoTradeEnabled then return end
+
+		local player = hasSelected and matchedSelected or requester
 		if not player then return end
 
 		activeAcceptedTradePlayer = player.Name
@@ -5034,8 +5070,8 @@ do -- Cubix startup block
 	autoAcceptToggle = Tab:CreateToggle({
 		Name = "Auto Accept Player",
 		CurrentValue = false,
+		Flag = "AutoAcceptPlayerToggle",
 		Callback = function(val)
-			if autoPasteApplyingSavedTargets then return end
 			autoTradeEnabled = val
 			if not val then
 				activeAcceptedTradePlayer = nil
@@ -5045,6 +5081,22 @@ do -- Cubix startup block
 			Rayfield:Notify({
 				Title = "Auto Trade",
 				Content = val and ("Enabled for: " .. (selectedPlayer or "Any Player")) or "Disabled",
+				Duration = 3,
+			})
+		end,
+	})
+
+	Tab:CreateToggle({
+		Name = "Auto Decline Other Players",
+		CurrentValue = false,
+		Flag = "AutoDeclineOthers",
+		Callback = function(val)
+			autoDeclineOthers = val == true
+			Rayfield:Notify({
+				Title = "Auto Trade",
+				Content = autoDeclineOthers
+					and "Trade requests from anyone except the selected player will be declined."
+					or "Auto decline disabled",
 				Duration = 3,
 			})
 		end,
@@ -5066,143 +5118,148 @@ do -- Cubix startup block
 		refreshPlayers()
 	end)
 
-	local PastebinTab = Window:CreateTab("Pastebin", "clipboard")
-	local userPastebinDevKey = ""
-	local userPastebinUsername = ""
-	local userPastebinPassword = ""
+	-- Wrapped in do/end so its locals don't count toward the 200-local limit of loadMain
+	do
+		local PastebinTab = Window:CreateTab("Pastebin", "clipboard")
+		local userPastebinDevKey = ""
+		local userPastebinUsername = ""
+		local userPastebinPassword = ""
 
-	PastebinTab:CreateLabel(
-		"TO GET DEV API KEY YOU NEED TO MAKE ACCOUNT ON PASTEBIN AFTER THAT GO TO https://pastebin.com/doc_api AND COPY YOUR DEV API KEY",
-		"info"
-	)
-	PastebinTab:CreateDivider()
+		PastebinTab:CreateLabel(
+			"TO GET DEV API KEY YOU NEED TO MAKE ACCOUNT ON PASTEBIN AFTER THAT GO TO https://pastebin.com/doc_api AND COPY YOUR DEV API KEY",
+			"info"
+		)
+		PastebinTab:CreateDivider()
 
-	PastebinTab:CreateInput({
-		Name = "Pastebin Dev API Key (Required)",
-		PlaceholderText = "Paste ONLY the API key (not a link)",
-		RemoveTextAfterFocusLost = false,
-		Callback = function(value)
-			value = tostring(value):gsub("%s+", ""):gsub("YouruniquedeveloperAPIkey:", ""):gsub(
-				"Your%w+developer%w+API%w+key:", "")
-			userPastebinDevKey = value
-		end,
-	})
-	PastebinTab:CreateInput({
-		Name = "Pastebin Username",
-		PlaceholderText = "Your Pastebin username",
-		RemoveTextAfterFocusLost = false,
-		Callback = function(value) userPastebinUsername = value end,
-	})
-	PastebinTab:CreateInput({
-		Name = "Pastebin Password",
-		PlaceholderText = "Your Pastebin password",
-		RemoveTextAfterFocusLost = false,
-		Callback = function(value) userPastebinPassword = value end,
-	})
+		-- No Flags on these three on purpose: Rayfield saves config files in plain text.
+		PastebinTab:CreateInput({
+			Name = "Pastebin Dev API Key (Required)",
+			PlaceholderText = "Paste ONLY the API key (not a link)",
+			RemoveTextAfterFocusLost = false,
+			Callback = function(value)
+				value = tostring(value):gsub("%s+", ""):gsub("YouruniquedeveloperAPIkey:", ""):gsub(
+					"Your%w+developer%w+API%w+key:", "")
+				userPastebinDevKey = value
+			end,
+		})
+		PastebinTab:CreateInput({
+			Name = "Pastebin Username",
+			PlaceholderText = "Your Pastebin username",
+			RemoveTextAfterFocusLost = false,
+			Callback = function(value) userPastebinUsername = value end,
+		})
+		PastebinTab:CreateInput({
+			Name = "Pastebin Password",
+			PlaceholderText = "Your Pastebin password",
+			RemoveTextAfterFocusLost = false,
+			Callback = function(value) userPastebinPassword = value end,
+		})
 
-	local pasteNameInput = PastebinTab:CreateInput({
-		Name = "House Name for Pastebin",
-		PlaceholderText = "Enter house name (optional)",
-		RemoveTextAfterFocusLost = false,
-		Callback = function() end,
-	})
+		local pasteNameInput = PastebinTab:CreateInput({
+			Name = "House Name for Pastebin",
+			PlaceholderText = "Enter house name (optional)",
+			RemoveTextAfterFocusLost = false,
+			Callback = function() end,
+		})
 
-	local function LoadHouseFromPastebin(pasteValue)
-		local houseData, pasteIdOrErr = loadHouseDataFromPastebin(pasteValue)
-		if not houseData then
-			return Rayfield:Notify({ Title = "Error", Content = tostring(pasteIdOrErr), Duration = 4 })
-		end
-		savedhouse = houseData
-		local furniturecost = 0
-		for _, v in pairs(savedhouse.furniture or {}) do
-			if furnituresdb[v.id] then
-				furniturecost += furnituresdb[v.id]
-					.cost or 0
+		local function LoadHouseFromPastebin(pasteValue)
+			local houseData, pasteIdOrErr = loadHouseDataFromPastebin(pasteValue)
+			if not houseData then
+				return Rayfield:Notify({ Title = "Error", Content = tostring(pasteIdOrErr), Duration = 4 })
 			end
-		end
-		local texturecost = 0
-		for _, v in pairs(savedhouse.textures or {}) do
-			if texturesdb.walls[v.walls] then texturecost += texturesdb.walls[v.walls].cost or 0 end
-			if texturesdb.floors[v.floors] then texturecost += texturesdb.floors[v.floors].cost or 0 end
-		end
-		local t_count = counttextures(savedhouse.textures)
-		local amb = savedhouse.ambiance and "Yes" or "No"
-		local typ = savedhouse.building_type or "-"
-		task.spawn(setscaninfo, countfurnitures(savedhouse.furniture), furniturecost, t_count, texturecost, amb, typ)
-		Rayfield:Notify({ Title = "Success", Content = "House loaded from Pastebin", Duration = 3, Image = "circle-check" })
-	end
-
-	PastebinTab:CreateInput({
-		Name = "Pastebin Link / ID",
-		PlaceholderText = "https://pastebin.com/xxxxxx or xxxxxx",
-		RemoveTextAfterFocusLost = true,
-		WaitTime = 2,
-		Callback = function(value) LoadHouseFromPastebin(value) end,
-	})
-
-	PastebinTab:CreateButton({
-		Name = "Save House to Pastebin",
-		Callback = function()
-			if not savedhouse then
-				return Rayfield:Notify({ Title = "Error", Content = "No house has been scanned or loaded", Duration = 3 })
-			end
-			if #userPastebinDevKey < 20 or not userPastebinDevKey:match("^[%w]+$") then
-				return Rayfield:Notify({
-					Title = "Invalid API Key",
-					Content =
-					"Paste ONLY the Pastebin Dev API key.\nDo not paste a URL.",
-					Duration = 5
-				})
-			end
-			local clean_house = deepCopy(savedhouse)
+			savedhouse = houseData
 			local furniturecost = 0
-			for _, v in pairs(clean_house.furniture or {}) do
-				if furnituresdb[v.id] then furniturecost += furnituresdb[v.id].cost or 0 end
-				v.hash = nil
-				v.was_free = nil
-				v.no_value = nil
-				v.was_default = nil
-				v.item_category = nil
-				v.item_kind = nil
-				v.occupied = v.occupied or nil
-				v.door_position = nil
-				v.last_position = nil
-				v.on = nil
+			for _, v in pairs(savedhouse.furniture or {}) do
+				if furnituresdb[v.id] then
+					furniturecost += furnituresdb[v.id]
+						.cost or 0
+				end
 			end
 			local texturecost = 0
-			for _, v in pairs(clean_house.textures or {}) do
+			for _, v in pairs(savedhouse.textures or {}) do
 				if texturesdb.walls[v.walls] then texturecost += texturesdb.walls[v.walls].cost or 0 end
 				if texturesdb.floors[v.floors] then texturecost += texturesdb.floors[v.floors].cost or 0 end
 			end
-			clean_house.total_cost = furniturecost + texturecost
-			clean_house.furniture_quantity = countfurnitures(clean_house.furniture)
-			clean_house.saved_by = "Cubix-HouseCloner"
-			clean_house.properties = nil
-			clean_house.house_id = nil
-			clean_house.listed_for_trade = nil
-			clean_house.unique = nil
-			clean_house.active_addons = nil
-			clean_house.allows_coop_building = nil
-			clean_house.house_pos = nil
-			clean_house.textures_hash = nil
-			clean_house.player = nil
-			local serializableHouse = serializeAutoPasteValue(clean_house)
-			local ok, encoded = pcall(function() return HttpService:JSONEncode(serializableHouse) end)
-			if not ok then return Rayfield:Notify({ Title = "Error", Content = "Failed to encode house data", Duration = 3 }) end
-			local apiUserKey, loginErr = getUserKey(userPastebinDevKey, userPastebinUsername, userPastebinPassword)
-			if not apiUserKey and loginErr ~= "NO_LOGIN" then
-				Rayfield:Notify({ Title = "Warning", Content = "Pastebin login failed; posting as guest", Duration = 3 })
-			end
-			local inputtedName = pasteNameInput.CurrentValue or ""
-			local pasteName = "CubixHouse" .. (inputtedName ~= "" and "_" .. inputtedName or "")
-			local result, err = createPaste(encoded, pasteName, userPastebinDevKey, apiUserKey)
-			if err or not result then
-				return Rayfield:Notify({ Title = "Pastebin Error", Content = tostring(err or result), Duration = 6 })
-			end
-			if setclipboard then setclipboard(result) end
-			Rayfield:Notify({ Title = "Success", Content = "House saved to Pastebin\nLink copied to clipboard", Duration = 8 })
-		end,
-	})
+			local t_count = counttextures(savedhouse.textures)
+			local amb = savedhouse.ambiance and "Yes" or "No"
+			local typ = savedhouse.building_type or "-"
+			task.spawn(setscaninfo, countfurnitures(savedhouse.furniture), furniturecost, t_count, texturecost, amb, typ)
+			Rayfield:Notify({ Title = "Success", Content = "House loaded from Pastebin", Duration = 3, Image =
+			"circle-check" })
+		end
+
+		PastebinTab:CreateInput({
+			Name = "Pastebin Link / ID",
+			PlaceholderText = "https://pastebin.com/xxxxxx or xxxxxx",
+			RemoveTextAfterFocusLost = true,
+			WaitTime = 2,
+			Callback = function(value) LoadHouseFromPastebin(value) end,
+		})
+
+		PastebinTab:CreateButton({
+			Name = "Save House to Pastebin",
+			Callback = function()
+				if not savedhouse then
+					return Rayfield:Notify({ Title = "Error", Content = "No house has been scanned or loaded", Duration = 3 })
+				end
+				if #userPastebinDevKey < 20 or not userPastebinDevKey:match("^[%w]+$") then
+					return Rayfield:Notify({
+						Title = "Invalid API Key",
+						Content =
+						"Paste ONLY the Pastebin Dev API key.\nDo not paste a URL.",
+						Duration = 5
+					})
+				end
+				local clean_house = deepCopy(savedhouse)
+				local furniturecost = 0
+				for _, v in pairs(clean_house.furniture or {}) do
+					if furnituresdb[v.id] then furniturecost += furnituresdb[v.id].cost or 0 end
+					v.hash = nil
+					v.was_free = nil
+					v.no_value = nil
+					v.was_default = nil
+					v.item_category = nil
+					v.item_kind = nil
+					v.occupied = v.occupied or nil
+					v.door_position = nil
+					v.last_position = nil
+					v.on = nil
+				end
+				local texturecost = 0
+				for _, v in pairs(clean_house.textures or {}) do
+					if texturesdb.walls[v.walls] then texturecost += texturesdb.walls[v.walls].cost or 0 end
+					if texturesdb.floors[v.floors] then texturecost += texturesdb.floors[v.floors].cost or 0 end
+				end
+				clean_house.total_cost = furniturecost + texturecost
+				clean_house.furniture_quantity = countfurnitures(clean_house.furniture)
+				clean_house.saved_by = "Cubix-HouseCloner"
+				clean_house.properties = nil
+				clean_house.house_id = nil
+				clean_house.listed_for_trade = nil
+				clean_house.unique = nil
+				clean_house.active_addons = nil
+				clean_house.allows_coop_building = nil
+				clean_house.house_pos = nil
+				clean_house.textures_hash = nil
+				clean_house.player = nil
+				local serializableHouse = serializeAutoPasteValue(clean_house)
+				local ok, encoded = pcall(function() return HttpService:JSONEncode(serializableHouse) end)
+				if not ok then return Rayfield:Notify({ Title = "Error", Content = "Failed to encode house data", Duration = 3 }) end
+				local apiUserKey, loginErr = getUserKey(userPastebinDevKey, userPastebinUsername, userPastebinPassword)
+				if not apiUserKey and loginErr ~= "NO_LOGIN" then
+					Rayfield:Notify({ Title = "Warning", Content = "Pastebin login failed; posting as guest", Duration = 3 })
+				end
+				local inputtedName = pasteNameInput.CurrentValue or ""
+				local pasteName = "CubixHouse" .. (inputtedName ~= "" and "_" .. inputtedName or "")
+				local result, err = createPaste(encoded, pasteName, userPastebinDevKey, apiUserKey)
+				if err or not result then
+					return Rayfield:Notify({ Title = "Pastebin Error", Content = tostring(err or result), Duration = 6 })
+				end
+				if setclipboard then setclipboard(result) end
+				Rayfield:Notify({ Title = "Success", Content = "House saved to Pastebin\nLink copied to clipboard", Duration = 8 })
+			end,
+		})
+	end
 
 	local function initializeFileManagementTabs()
 		local CreateFileTab = Window:CreateTab("Create File", "folder")
@@ -5487,6 +5544,7 @@ do -- Cubix startup block
 			local outputName = ""
 			local busy = false
 			local sourceDropdown
+			local convertSearch = ""
 			local status = ConverterTab:CreateLabel("Put source JSON files in HouseFS/Convert, then refresh the list.",
 				"info")
 
@@ -5502,7 +5560,8 @@ do -- Cubix startup block
 					local options = {}
 					for _, path in ipairs(listfiles(convertPath)) do
 						local name = getBaseFileName(path)
-						if name:lower():sub(-5) == ".json" and isfile(convertPath .. "/" .. name) then
+						if name:lower():sub(-5) == ".json" and isfile(convertPath .. "/" .. name)
+							and (convertSearch == "" or string.find(string.lower(name), string.lower(convertSearch), 1, true)) then
 							table.insert(options, name)
 						end
 					end
@@ -5627,6 +5686,15 @@ do -- Cubix startup block
 					if choice == "Rage" or choice == "TBI" then sourceCloner = choice end
 				end,
 			})
+			ConverterTab:CreateInput({
+				Name = "Search Convert Files",
+				PlaceholderText = "Type to filter files...",
+				RemoveTextAfterFocusLost = false,
+				Callback = function(value)
+					convertSearch = tostring(value or "")
+					refreshSources()
+				end,
+			})
 			sourceDropdown = ConverterTab:CreateDropdown({
 				Name = "File to Convert",
 				Options = {},
@@ -5690,10 +5758,404 @@ do -- Cubix startup block
 					})
 				end
 			})
+
+			-----------------------------------------------------------------
+			-- Export: Cubix file -> Rage / TBI
+			-----------------------------------------------------------------
+			local exportPath = houseFSPath .. "/Export"
+			local exportTarget = "Rage"
+			local exportDropdown
+			local exportBusy = false
+			local exportSearch = ""
+
+			-- Color3 -> {r,g,b}; drops Instances/CFrames etc. (used for ambiance)
+			local function plainColors(value)
+				local t = typeof(value)
+				if t == "Color3" then return { value.R, value.G, value.B } end
+				if t == "table" then
+					local out = {}
+					for k, v in pairs(value) do
+						local nv = plainColors(v)
+						if nv ~= nil then out[type(k) == "number" and k or tostring(k)] = nv end
+					end
+					return out
+				end
+				if t == "CFrame" or t == "Vector3" or t == "Instance" or t == "function" then return nil end
+				return value
+			end
+
+			local function exportItem(item)
+				local out = serializeAutoPasteValue(item)
+				if type(out) ~= "table" then error("Invalid furniture entry", 0) end
+
+				-- CFrame -> 12 numbers
+				if typeof(item.cframe) == "CFrame" then
+					out.cframe = { item.cframe:GetComponents() }
+				elseif type(item.cframe) == "table" and #item.cframe == 12 then
+					out.cframe = item.cframe
+				else
+					error("Invalid CFrame for " .. tostring(item.id), 0)
+				end
+
+				-- Colors -> { ["1"] = {r,g,b}, ... }
+				local colors = {}
+				for index, color in pairs(item.colors or {}) do
+					local r, g, b
+					if typeof(color) == "Color3" then
+						r, g, b = color.R, color.G, color.B
+					elseif type(color) == "table" then
+						r = color[1] or color.R or color.r
+						g = color[2] or color.G or color.g
+						b = color[3] or color.B or color.b
+					end
+					if r and g and b then
+						colors[tostring(tonumber(index) or index)] = { r, g, b }
+					end
+				end
+				out.colors = colors
+				return out
+			end
+
+			local function exportHouse(houseData, target)
+				local keys = {}
+				for key in pairs(houseData.furniture or {}) do table.insert(keys, key) end
+				table.sort(keys, function(a, b)
+					local na, nb = tonumber(a), tonumber(b)
+					if na and nb then return na < nb end
+					return tostring(a) < tostring(b)
+				end)
+
+				local list = {}
+				for _, key in ipairs(keys) do
+					table.insert(list, exportItem(houseData.furniture[key]))
+				end
+
+				local houseType = getFileHouseType(houseData)
+				local ambiance = houseData.ambiance and plainColors(houseData.ambiance) or nil
+
+				local rooms = {}
+				for room, surfaces in pairs(houseData.textures or {}) do
+					if type(room) == "string" and type(surfaces) == "table" then
+						table.insert(rooms, room)
+					end
+				end
+				table.sort(rooms)
+
+				if target == "Rage" then
+					local furniture = {}
+					for i, item in ipairs(list) do furniture[tostring(i)] = item end
+					local textures = {}
+					for _, room in ipairs(rooms) do
+						local s = houseData.textures[room]
+						textures[room] = {}
+						if s.walls then textures[room].walls = s.walls end
+						if s.floors then textures[room].floors = s.floors end
+					end
+					return {
+						building_type = houseType,
+						furniture = furniture,
+						textures = textures,
+						ambiance = ambiance,
+					}, #list
+				else -- TBI
+					local textures = {}
+					for _, room in ipairs(rooms) do
+						local s = houseData.textures[room]
+						if s.walls then table.insert(textures, { room = room, id = s.walls, type = "walls" }) end
+						if s.floors then table.insert(textures, { room = room, id = s.floors, type = "floors" }) end
+					end
+					return {
+						buildingType = houseType,
+						furnitures = list,
+						textures = textures,
+						ambiance = ambiance,
+					}, #list
+				end
+			end
+
+			local function refreshExportFiles()
+				local options = {}
+				local listed, files = pcall(listfiles, houseFilesPath)
+				if listed and type(files) == "table" then
+					for _, path in ipairs(files) do
+						local name = getBaseFileName(path)
+						if (name:sub(-5) == ".json" or name:sub(-4) == ".txt" or name:sub(-4) == ".lua")
+							and (exportSearch == "" or string.find(string.lower(name), string.lower(exportSearch), 1, true)) then
+							table.insert(options, name)
+						end
+					end
+				end
+				table.sort(options, naturalSort)
+				if exportDropdown then
+					pcall(function() exportDropdown:Refresh(options, true) end)
+				end
+				return #options
+			end
+
+			ConverterTab:CreateSection("Export Cubix Files To Rage / TBI")
+
+			ConverterTab:CreateDropdown({
+				Name = "Export Format",
+				Options = { "Rage", "TBI" },
+				CurrentOption = { "Rage" },
+				MultipleOptions = false,
+				Flag = "ExportTargetFormat",
+				Callback = function(value)
+					local choice = type(value) == "table" and value[1] or value
+					if choice == "Rage" or choice == "TBI" then exportTarget = choice end
+				end,
+			})
+
+			ConverterTab:CreateInput({
+				Name = "Search Export Files",
+				PlaceholderText = "Type to filter files...",
+				RemoveTextAfterFocusLost = false,
+				Callback = function(value)
+					exportSearch = tostring(value or "")
+					refreshExportFiles()
+				end,
+			})
+
+			exportDropdown = ConverterTab:CreateDropdown({
+				Name = "Cubix File(s) to Export",
+				Options = {},
+				CurrentOption = {},
+				MultipleOptions = true,
+				Callback = function(_) end,
+			})
+
+			ConverterTab:CreateButton({
+				Name = "Refresh Export List",
+				Callback = function()
+					local n = refreshExportFiles()
+					Rayfield:Notify({ Title = "Export", Content = n .. " file(s) found", Duration = 2 })
+				end,
+			})
+
+			ConverterTab:CreateButton({
+				Name = "Export Selected",
+				Callback = function()
+					if exportBusy then return end
+					local selected = exportDropdown.CurrentOption
+					if type(selected) == "string" then selected = { selected } end
+					if type(selected) ~= "table" or #selected == 0 then
+						return Rayfield:Notify({ Title = "Export", Content = "Select at least one file", Duration = 3 })
+					end
+
+					exportBusy = true
+					local target = exportTarget
+					local done, failed = 0, 0
+
+					pcall(function()
+						if not isfolder(houseFSPath) then makefolder(houseFSPath) end
+						if not isfolder(exportPath) then makefolder(exportPath) end
+					end)
+
+					for _, filename in ipairs(selected) do
+						local ok, result = pcall(function()
+							local houseData, loadErr = loadHouseDataFromFile(filename)
+							if not houseData then error(loadErr or "Could not load file", 0) end
+							local exported, count = exportHouse(houseData, target)
+							local encoded = HttpService:JSONEncode(exported)
+
+							local base = sanitizeFileName(getBaseFileName(filename)) or "house"
+							local name, suffix = base .. " (" .. target .. ").json", 2
+							while isfile(exportPath .. "/" .. name) do
+								name = base .. " (" .. target .. " " .. suffix .. ").json"
+								suffix += 1
+							end
+							writefile(exportPath .. "/" .. name, encoded)
+							return name, count
+						end)
+
+						if ok then
+							done += 1
+							print("[Cubix Export] " .. tostring(filename) .. " -> HouseFS/Export/" .. tostring(result))
+						else
+							failed += 1
+							warn("[Cubix Export] " .. tostring(filename) .. " failed: " .. tostring(result))
+						end
+						task.wait()
+					end
+
+					exportBusy = false
+					status:Set("Exported " .. done .. " file(s) as " .. target .. " | Folder: HouseFS/Export")
+					Rayfield:Notify({
+						Title = "Export",
+						Content = "Exported " .. done .. " as " .. target
+							.. (failed > 0 and ("\n" .. failed .. " failed (see console)") or "")
+							.. "\nSaved in HouseFS/Export",
+						Duration = 6,
+					})
+				end,
+			})
+
+			refreshExportFiles()
 			refreshSources()
 		end
 	end
 	initializeFileManagementTabs()
+
+	local function initializeScannerAndPreview()
+		local ScannerTab = Window:CreateTab("Scanner", "search")
+		local PreviewTab = Window:CreateTab("Ghost Preview", "eye")
+		local scanRows = {}
+		local scanDropdown
+		local scanStatus
+		local previewModel
+		local previewBusy = false
+
+		local function clearGhostPreview()
+			if previewModel then pcall(function() previewModel:Destroy() end) end
+			previewModel = nil
+			local old = workspace:FindFirstChild("CubixGhostPreview")
+			if old then old:Destroy() end
+		end
+
+		ScannerTab:CreateSection("Server House Scan")
+		scanStatus = ScannerTab:CreateLabel("Status: Not scanned", "search")
+		scanDropdown = ScannerTab:CreateDropdown({
+			Name = "Scanned Houses", Options = {}, CurrentOption = {},
+			Callback = function(option)
+				local selected = type(option) == "table" and option[1] or option
+				for _, row in ipairs(scanRows) do
+					if row.label == selected then
+						setscaninfo(row.furnitureCount or 0, row.furnitureValue or 0, 0, 0, "Unknown", row.kind or "-")
+						break
+					end
+				end
+			end,
+		})
+
+		local function scanAllServerHouses()
+			task.spawn(function()
+				table.clear(scanRows)
+					pcall(function() scanStatus:Set("Status: Reading houses in this server...") end)
+					local exteriors = {}
+					local ok, data = pcall(function() return ClientData.get("house_exteriors") end)
+					if ok and type(data) == "table" then
+						for _, exterior in pairs(data) do
+							if type(exterior) == "table" and exterior.house_id and exterior.player then
+								table.insert(exteriors, exterior)
+							end
+						end
+					end
+					table.sort(exteriors, function(a, b)
+						return tostring(a.player_name or ""):lower() < tostring(b.player_name or ""):lower()
+					end)
+					local ownManager = {}
+					pcall(function() ownManager = ClientData.get("house_manager") or {} end)
+					local ownById = {}
+					for _, h in pairs(ownManager) do if type(h) == "table" then ownById[tostring(h.house_id)] = h end end
+					local api = ReplicatedStorage:WaitForChild("API")
+					local subscribe = api:FindFirstChild("HousingAPI/SubscribeToHouse")
+					local getFurniture = api:FindFirstChild("HousingAPI/GetFurnitureWithinHouse")
+					if subscribe then
+						pcall(function() subscribe:FireServer(plr) end)
+						task.wait(0.8)
+					end
+					for index, exterior in ipairs(exteriors) do
+						local owner = exterior.player
+						local ownerName = tostring(exterior.player_name or (typeof(owner) == "Instance" and owner.Name) or "Unknown")
+						local houseId = exterior.house_id
+						local count, value, readState = nil, nil, "Not readable (not your house)"
+						if owner == plr and getFurniture then
+							local success, reply = pcall(function() return getFurniture:InvokeServer(houseId) end)
+							if success and type(reply) == "table" then
+								count, value = 0, 0
+								for _, wrapped in pairs(reply) do
+									local item = type(wrapped) == "table" and (wrapped.data or wrapped) or nil
+									if type(item) == "table" and item.id then
+										count += 1
+										local db = furnituresdb[item.id]
+										if type(db) == "table" then value += tonumber(db.cost) or 0 end
+									end
+								end
+								readState = "Read"
+							else
+								readState = "Read failed"
+							end
+						end
+						local kind = tostring(exterior.building_type or exterior.kind or "Unknown")
+						local label = string.format("%s | %s | #%s | %s", ownerName, kind, tostring(houseId), count and (tostring(count) .. " pieces / $" .. tostring(value)) or readState)
+						table.insert(scanRows, { label = label, owner = owner, houseId = houseId, kind = kind, furnitureCount = count, furnitureValue = value })
+						if index % 5 == 0 then task.wait(0.15) end
+					end
+					local options = {}
+					for _, row in ipairs(scanRows) do table.insert(options, row.label) end
+					pcall(function() scanDropdown:Refresh(options, true) end)
+					pcall(function() scanStatus:Set("Status: Complete — " .. #scanRows .. " house(s) found in this server. Other players' private furniture is not exposed unless the game streams an accessible interior.") end)
+					Rayfield:Notify({ Title = "Scan All Houses", Content = "Found " .. #scanRows .. " house(s) in this server.", Duration = 5 })
+				end)
+			end)
+		end
+
+		ScannerTab:CreateButton({ Name = "Scan All Houses in Server", Callback = scanAllServerHouses })
+		ScannerTab:CreateButton({ Name = "Refresh Scan List", Callback = function()
+			local options = {}
+			for _, row in ipairs(scanRows) do table.insert(options, row.label) end
+			pcall(function() scanDropdown:Refresh(options, true) end)
+		end })
+		ScannerTab:CreateParagraph({ Title = "Scan scope", Content = "Lists every house exterior currently published in your server. Furniture count and estimated value are read only for your own houses; other players' private layouts are not fetched or bypassed." })
+
+		PreviewTab:CreateSection("Unlimited Ghost Preview")
+		PreviewTab:CreateParagraph({ Title = "Loaded layout", Content = "Load a house layout first using your existing file or Pastebin controls, then build its preview here. The preview processes every furniture entry; it does not truncate the layout to a fixed piece count." })
+		PreviewTab:CreateButton({ Name = "Build Full Ghost Preview", Callback = function()
+			if previewBusy then return Rayfield:Notify({ Title = "Preview", Content = "A preview is already being built.", Duration = 3 }) end
+			if type(savedhouse) ~= "table" or type(savedhouse.furniture) ~= "table" then
+				return Rayfield:Notify({ Title = "Preview", Content = "Load a house layout first.", Duration = 4 })
+			end
+			local interior = workspace:FindFirstChild("HouseInteriors")
+			local blueprint = interior and interior:FindFirstChild("blueprint")
+			local houseModel = blueprint and blueprint:GetChildren()[1]
+			local special = houseModel and houseModel:FindFirstChild("SpecialParts")
+			local originPart = special and special:FindFirstChild("FurnitureOrigin")
+			if not originPart then return Rayfield:Notify({ Title = "Preview", Content = "Enter a house first so its furniture origin is available.", Duration = 4 }) end
+			clearGhostPreview()
+			previewBusy = true
+			task.spawn(function()
+				local holder = Instance.new("Model")
+				holder.Name = "CubixGhostPreview"
+				holder.Parent = workspace
+				previewModel = holder
+				local highlight = Instance.new("Highlight")
+				highlight.FillColor = Color3.fromRGB(115, 190, 255)
+				highlight.OutlineColor = Color3.fromRGB(190, 225, 255)
+				highlight.FillTransparency = 0.78
+				highlight.OutlineTransparency = 0.15
+				highlight.Parent = holder
+				local origin = originPart.CFrame
+				local total, made, skipped = 0, 0, 0
+				for _, item in pairs(savedhouse.furniture) do
+					total += 1
+					if type(item) == "table" and typeof(item.cframe) == "CFrame" then
+						local ghost = Instance.new("Part")
+						ghost.Name = "FurnitureGhost_" .. tostring(item.id or total)
+						ghost.Anchored = true
+						ghost.CanCollide, ghost.CanTouch, ghost.CanQuery = false, false, false
+						ghost.Material = Enum.Material.ForceField
+						ghost.Color = Color3.fromRGB(115, 190, 255)
+						ghost.Transparency = 0.48
+						local scale = tonumber(item.scale) or 1
+						ghost.Size = Vector3.new(2, 2, 2) * math.clamp(scale, 0.1, 10)
+						ghost.CFrame = origin * item.cframe
+						ghost.Parent = holder
+						made += 1
+					else
+						skipped += 1
+					end
+					if made % 25 == 0 then task.wait() end
+				end
+				previewBusy = false
+				Rayfield:Notify({ Title = "Ghost Preview", Content = string.format("Previewed %d/%d entries%s. Blue boxes are placement markers, not exact furniture models.", made, total, skipped > 0 and ("; skipped " .. skipped) or ""), Duration = 6 })
+			end)
+		end })
+		PreviewTab:CreateButton({ Name = "Clear Ghost Preview", Callback = function()
+			clearGhostPreview()
+			Rayfield:Notify({ Title = "Ghost Preview", Content = "Preview cleared.", Duration = 2 })
+		end })
+	end
+	initializeScannerAndPreview()
 
 	local function initializeTeleportAndStartup()
 		local Teleport = Window:CreateTab("Teleport", "map-pin")
@@ -5792,30 +6254,26 @@ do -- Cubix startup block
 		freshPurchases = safeReadJSON(freshPurchasesPath) or {}
 		pasteCheckpoint = safeReadJSON(pasteCheckpointPath)
 		if pasteCheckpoint and pasteCheckpoint.state == "idle" then pasteCheckpoint = nil end
-		refreshOwnedHouses()
-		local loadCallOk, loadedOk, loadInfo = pcall(loadAutoPasteConfig)
-		if not loadCallOk then
-			warn("[Cubix AutoSave] Failed to load Auto Paste config: " .. tostring(loadedOk))
-		elseif loadedOk == false and loadInfo ~= "No saved Auto Paste config found" then
-			warn("[Cubix AutoSave] " .. tostring(loadInfo))
-		end
-		autoPasteConfigReady = true
 
-		-- Restore the saved toggle visually without re-entering its callback.
-		if kaliremAP.toggle then
-			kaliremAP.changing = true
-			pcall(function()
-				kaliremAP.toggle:Set(kaliremAP.enabled)
-			end)
-			kaliremAP.changing = false
-		end
+		-- Load all saved settings through Rayfield's official config system.
+		task.spawn(function()
+			-- Wait for the house list so saved target houses can be matched by name
+			local deadline = tick() + 8
+			while tick() < deadline do
+				local ok, m = pcall(function() return ClientData.get("house_manager") end)
+				if ok and type(m) == "table" and next(m) then break end
+				task.wait(0.25)
+			end
+			refreshOwnedHouses()
 
-		-- Re-discover currently available Kalirem houses when the saved toggle was on.
-		if kaliremAP.enabled then
-			kaliremAP.selectAvailable(true)
-		end
+			local ok, err = pcall(function() Rayfield:LoadConfiguration() end)
+			if not ok then warn("[Cubix] LoadConfiguration failed: " .. tostring(err)) end
 
-		autoSaveAutoPasteConfig()
+			refreshPlayers()
+			rebuildQueueLabel()
+			setAPFileInfo()
+			autoPasteConfigReady = true -- from here on, changes are saved
+		end)
 
 		task.spawn(function()
 			local deadline = tick() + 10
@@ -5827,6 +6285,8 @@ do -- Cubix startup block
 				task.wait(0.25)
 			until tick() >= deadline
 
+			ensureTradeLicense()
+			task.wait(1)
 			ensureTradeLicenseInHotbar()
 		end)
 
@@ -5835,3 +6295,11 @@ do -- Cubix startup block
 	initializeTeleportAndStartup()
 end
 
+local startupOk, startupErr = xpcall(loadMain, function(err)
+	local trace = (debug and type(debug.traceback) == "function") and debug.traceback(tostring(err), 2) or tostring(err)
+	warn("[Cubix Mobile Startup Error] " .. trace)
+	return trace
+end)
+if not startupOk then
+	warn("[Cubix] Startup failed. See the error printed above: " .. tostring(startupErr))
+end
