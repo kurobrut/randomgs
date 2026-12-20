@@ -616,6 +616,8 @@ local function loadMain()
 	local autoBuyQueuedEnabled = false
 	local autoBuyQueuedRunning = false
 	local autoBuyQueuedToggle
+	local pendingAutoPasteRenameIds = {}
+	local finalizeAutoPasteHouseRename
 	local autoTradeEnabled = false
 	local selectedPlayer = nil
 	local autoAcceptToggle
@@ -2758,7 +2760,40 @@ local function loadMain()
 				})
 			end
 
+			-- In File Queue mode, Start performs the queued purchases first, then
+			-- continues into the normal check/enter/paste runner.
+			if autoPasteSource == "filequeue" then
+				autoPasteRunning = true
+				stopFlag = false
+				setAPStatus("Buying queued house types...")
+				autoBuyQueuedEnabled = true
+				if autoBuyQueuedHouses then autoBuyQueuedHouses() end
+				while autoBuyQueuedRunning and autoPasteRunning and not stopFlag do
+					task.wait(0.25)
+				end
+				if stopFlag or not autoPasteRunning then
+					setAPStatus("Stopped during Auto Buy")
+					return
+				end
+				autoPasteRunning = false
+				autoBuyQueuedEnabled = false
+				if autoBuyQueuedToggle then pcall(function() autoBuyQueuedToggle:Set(false) end) end
+			end
+
 			refreshOwnedHouses()
+			if autoPasteSource == "filequeue" then
+				-- Add owned houses whose exact type is represented in the queue.
+				-- The queue runner still consumes at most one house per file entry.
+				for houseId, ownedType in pairs(ownedHouseTypeMap) do
+					for _, queuedEntry in ipairs(fileQueue) do
+						local queuedType = getFileHouseType(queuedEntry.houseData)
+						if isExactSameHouseType(queuedType, ownedType) then
+							autoPasteSelections[houseId] = ownedHouseLabelById[houseId] or tostring(houseId)
+							break
+						end
+					end
+				end
+			end
 			local candidateIds = kaliremAP.buildCandidateIds()
 
 			if #candidateIds == 0 then
@@ -2856,6 +2891,7 @@ local function loadMain()
 						local pasteResult = pasteIntoHouse(matchedId, houseName, fileEntry.houseData, autoPasteMode,
 							fileType, fileEntry.filename)
 						if pasteResult == true then
+							if finalizeAutoPasteHouseRename then finalizeAutoPasteHouseRename(matchedId) end
 							setAutoPasteBoard(matchedId, "pasted", "Pasted " .. tostring(fileEntry.filename))
 							progressIndex += 1
 							usedHouseIds[matchedId] = true
@@ -3155,14 +3191,31 @@ local function loadMain()
 			for _, house in ipairs(newHouses) do
 				-- Only purchase-confirmed new house IDs bypass old completion records.
 				markFreshPurchase(house.house_id)
-				renameNextNumber += 1
-				local newName = "Kalirem " .. tostring(renameNextNumber)
-				enqueueHouseRename(house.house_id, newName)
-				Rayfield:Notify({ Title = "Rename queued", Content = newName, Duration = 2 })
+				if autoPasteRunning and autoPasteSource == "filequeue" then
+					pendingAutoPasteRenameIds[tostring(house.house_id)] = house.house_id
+				else
+					renameNextNumber += 1
+					local newName = "Kalirem " .. tostring(renameNextNumber)
+					enqueueHouseRename(house.house_id, newName)
+					Rayfield:Notify({ Title = "Rename queued", Content = newName, Duration = 2 })
+				end
 			end
 
-			runRenameQueue()
+			if not (autoPasteRunning and autoPasteSource == "filequeue") then runRenameQueue() end
 			return #newHouses
+		end
+
+	finalizeAutoPasteHouseRename = function(houseId)
+			local key = tostring(houseId)
+			if not pendingAutoPasteRenameIds[key] then return false end
+			pendingAutoPasteRenameIds[key] = nil
+			getNextKaliremNumber()
+			renameNextNumber += 1
+			local newName = "Kalirem " .. tostring(renameNextNumber)
+			enqueueHouseRename(houseId, newName)
+			runRenameQueue()
+			Rayfield:Notify({Title = "Rename queued", Content = newName .. " (after paste)", Duration = 2})
+			return true
 		end
 
 	local function buyOneHouse(kind)
