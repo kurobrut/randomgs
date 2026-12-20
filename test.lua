@@ -5293,9 +5293,7 @@ local function loadMain()
 	-- Wrapped in do/end so its locals don't count toward the 200-local limit of loadMain
 	do
 		local PastebinTab = Window:CreateTab("Pastebin", "clipboard")
-		local userPastebinDevKey = ""
-		local userPastebinUsername = ""
-		local userPastebinPassword = ""
+		local pastebinState = { devKey = "", username = "", password = "" }
 
 		PastebinTab:CreateLabel(
 			"TO GET DEV API KEY YOU NEED TO MAKE ACCOUNT ON PASTEBIN AFTER THAT GO TO https://pastebin.com/doc_api AND COPY YOUR DEV API KEY",
@@ -5311,30 +5309,30 @@ local function loadMain()
 			Callback = function(value)
 				value = tostring(value):gsub("%s+", ""):gsub("YouruniquedeveloperAPIkey:", ""):gsub(
 					"Your%w+developer%w+API%w+key:", "")
-				userPastebinDevKey = value
+				pastebinState.devKey = value
 			end,
 		})
 		PastebinTab:CreateInput({
 			Name = "Pastebin Username",
 			PlaceholderText = "Your Pastebin username",
 			RemoveTextAfterFocusLost = false,
-			Callback = function(value) userPastebinUsername = value end,
+			Callback = function(value) pastebinState.username = value end,
 		})
 		PastebinTab:CreateInput({
 			Name = "Pastebin Password",
 			PlaceholderText = "Your Pastebin password",
 			RemoveTextAfterFocusLost = false,
-			Callback = function(value) userPastebinPassword = value end,
+			Callback = function(value) pastebinState.password = value end,
 		})
 
-		local pasteNameInput = PastebinTab:CreateInput({
+		PastebinTab.pasteNameInput = PastebinTab:CreateInput({
 			Name = "House Name for Pastebin",
 			PlaceholderText = "Enter house name (optional)",
 			RemoveTextAfterFocusLost = false,
 			Callback = function() end,
 		})
 
-		local function LoadHouseFromPastebin(pasteValue)
+		PastebinTab.LoadHouseFromPastebin = function(pasteValue)
 			local houseData, pasteIdOrErr = loadHouseDataFromPastebin(pasteValue)
 			if not houseData then
 				return Rayfield:Notify({ Title = "Error", Content = tostring(pasteIdOrErr), Duration = 4 })
@@ -5365,7 +5363,7 @@ local function loadMain()
 			PlaceholderText = "https://pastebin.com/xxxxxx or xxxxxx",
 			RemoveTextAfterFocusLost = true,
 			WaitTime = 2,
-			Callback = function(value) LoadHouseFromPastebin(value) end,
+			Callback = function(value) PastebinTab.LoadHouseFromPastebin(value) end,
 		})
 
 		PastebinTab:CreateButton({
@@ -5374,7 +5372,7 @@ local function loadMain()
 				if not savedhouse then
 					return Rayfield:Notify({ Title = "Error", Content = "No house has been scanned or loaded", Duration = 3 })
 				end
-				if #userPastebinDevKey < 20 or not userPastebinDevKey:match("^[%w]+$") then
+				if #pastebinState.devKey < 20 or not pastebinState.devKey:match("^[%w]+$") then
 					return Rayfield:Notify({
 						Title = "Invalid API Key",
 						Content =
@@ -5417,13 +5415,13 @@ local function loadMain()
 				local serializableHouse = serializeAutoPasteValue(clean_house)
 				local ok, encoded = pcall(function() return HttpService:JSONEncode(serializableHouse) end)
 				if not ok then return Rayfield:Notify({ Title = "Error", Content = "Failed to encode house data", Duration = 3 }) end
-				local apiUserKey, loginErr = getUserKey(userPastebinDevKey, userPastebinUsername, userPastebinPassword)
+				local apiUserKey, loginErr = getUserKey(pastebinState.devKey, pastebinState.username, pastebinState.password)
 				if not apiUserKey and loginErr ~= "NO_LOGIN" then
 					Rayfield:Notify({ Title = "Warning", Content = "Pastebin login failed; posting as guest", Duration = 3 })
 				end
-				local inputtedName = pasteNameInput.CurrentValue or ""
+				local inputtedName = PastebinTab.pasteNameInput.CurrentValue or ""
 				local pasteName = "CubixHouse" .. (inputtedName ~= "" and "_" .. inputtedName or "")
-				local result, err = createPaste(encoded, pasteName, userPastebinDevKey, apiUserKey)
+				local result, err = createPaste(encoded, pasteName, pastebinState.devKey, apiUserKey)
 				if err or not result then
 					return Rayfield:Notify({ Title = "Pastebin Error", Content = tostring(err or result), Duration = 6 })
 				end
