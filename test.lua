@@ -2328,6 +2328,83 @@ local function loadMain()
 			"Preflight passed: " .. count .. " available furniture; skipped " .. skipped .. "; estimated $" .. cost
 	end
 
+
+	-- Pawify-style outside check: read only the owned target house and compare
+	-- saved furniture IDs/poses/scale/colors. Textures are not exposed by this
+	-- outside read, so layouts with saved textures still enter and run paint.
+	local function autoPasteLayoutAlreadyPresent(houseId, houseData)
+		if type(houseData) ~= "table" or type(houseData.furniture) ~= "table" then
+			return false, "invalid_layout"
+		end
+		if type(houseData.textures) == "table" and next(houseData.textures) ~= nil
+			and Pastetextures and Pastetextures.CurrentValue then
+			return false, "textures_need_interior_check"
+		end
+		local api = ReplicatedStorage:FindFirstChild("API")
+		local getFurniture = api and api:FindFirstChild("HousingAPI/GetFurnitureWithinHouse")
+		if not getFurniture then return false, "outside_reader_unavailable" end
+		local ok, reply = pcall(function()
+			return getFurniture:InvokeServer(houseId)
+		end)
+		if not ok or type(reply) ~= "table" then return false, "outside_read_failed" end
+
+		local current = {}
+		for _, wrapped in pairs(reply) do
+			local item = type(wrapped) == "table" and (wrapped.data or wrapped) or nil
+			if type(item) == "table" and item.id then table.insert(current, item) end
+		end
+		local function closeCFrame(a, b)
+			if typeof(a) ~= "CFrame" and type(a) == "table" then
+				local good, converted = pcall(function() return CFrame.new(table.unpack(a)) end)
+				if good then a = converted end
+			end
+			if typeof(b) ~= "CFrame" and type(b) == "table" then
+				local good, converted = pcall(function() return CFrame.new(table.unpack(b)) end)
+				if good then b = converted end
+			end
+			if typeof(a) ~= "CFrame" or typeof(b) ~= "CFrame" then return false end
+			local ac, bc = {a:GetComponents()}, {b:GetComponents()}
+			for i = 1, 12 do
+				if math.abs((ac[i] or 0) - (bc[i] or 0)) > 0.035 then return false end
+			end
+			return true
+		end
+		local function sameValue(a, b)
+			if type(a) ~= "table" or type(b) ~= "table" then return a == b end
+			for k, v in pairs(a) do
+				if type(v) == "number" and type(b[k]) == "number" then
+					if math.abs(v - b[k]) > 0.01 then return false end
+				elseif type(v) == "table" then
+					if not sameValue(v, b[k]) then return false end
+				elseif v ~= b[k] then return false end
+			end
+			for k in pairs(b) do if a[k] == nil then return false end end
+			return true
+		end
+
+		local matched = 0
+		local used = {}
+		local expected = 0
+		for _, saved in pairs(houseData.furniture) do
+			if type(saved) == "table" and saved.id then
+				expected += 1
+				for index, live in ipairs(current) do
+					if not used[index] and live.id == saved.id
+						and closeCFrame(live.cframe, saved.cframe)
+						and (live.scale == saved.scale or (live.scale == nil and saved.scale == nil))
+						and sameValue(live.colors or {}, saved.colors or {}) then
+						used[index] = true
+						matched += 1
+						break
+					end
+				end
+			end
+		end
+		return expected > 0 and matched == expected, {
+			matched = matched, expected = expected, current = #current
+		}
+	end
+
 	local function pasteIntoHouse(houseId, houseName, houseData, mode, expectedType, fileLabel)
 		local mutationStarted = false
 		local safetyStopped = false
@@ -2377,6 +2454,27 @@ local function loadMain()
 
 		if not checkTargetName() then return false end
 
+		setAPStatus("Checking house layout")
+		local alreadyBuilt, checkInfo = autoPasteLayoutAlreadyPresent(houseId, houseData)
+		if alreadyBuilt then
+			Rayfield:Notify({
+				Title = "Auto Paste",
+				Content = houseName .. " already has the complete layout. Skipping paste.",
+				Duration = 4,
+			})
+			recordPasteSuccess(houseId, houseName,
+				autoPasteSource == "filequeue" and "File Queue" or "Loaded House", fileLabel)
+			deselectAutoPasteTarget(houseId)
+			autoSaveAutoPasteConfig()
+			return true
+		elseif type(checkInfo) == "table" then
+			print(string.format("[Auto Paste] Outside check %s: %d/%d matching pieces (%d total)",
+				tostring(houseName), checkInfo.matched or 0, checkInfo.expected or 0, checkInfo.current or 0))
+		else
+			print("[Auto Paste] Outside check unavailable for " .. tostring(houseName)
+				.. "; continuing with normal enter/readiness checks (" .. tostring(checkInfo) .. ")")
+		end
+
 		local readOk, existingInterior = pcall(function() return cd.get("house_interior") end)
 		local alreadyInside = readOk and existingInterior and tostring(existingInterior.house_id) == tostring(houseId)
 		local loaded, loadErr = true, nil
@@ -2399,7 +2497,7 @@ local function loadMain()
 			task.wait(1)
 		end
 
-		setAPStatus("Entering house")
+		setAPStatus("Enter — " .. tostring(houseName))
 		Rayfield:Notify({ Title = "Auto Paste", Content = "Entering loaded house: " .. houseName, Duration = 3 })
 
 		local inside = alreadyInside == true
@@ -2450,7 +2548,7 @@ local function loadMain()
 			return false
 		end
 
-		setAPStatus("Preparing paste")
+		setAPStatus("Paste — preparing " .. tostring(houseName))
 
 		local actualType = getCurrentHouseType()
 		if actualType then ownedHouseTypeMap[houseId] = actualType end
@@ -2532,6 +2630,7 @@ local function loadMain()
 				.time(),
 			source_count = countFurniture(houseData)
 		})
+		setAPStatus("Paste — applying furniture")
 		local monitoring = true
 		task.spawn(function()
 			while monitoring do
@@ -2552,7 +2651,7 @@ local function loadMain()
 		end
 		if not checkTargetName() then pasteOk = false end
 		if pasteOk ~= true then
-			Rayfield:Notify({ Title = "Auto Paste", Content = "Paste failed for " .. houseName .. "; queue item kept", Duration = 5 })
+			Rayfield:Notify({ Title = "Auto Paste", Content = "Paste/verify/paint failed for " .. houseName .. "; queue item kept", Duration = 5 })
 			exitCurrentHouse()
 			return false
 		end
@@ -2560,6 +2659,7 @@ local function loadMain()
 			exitCurrentHouse()
 			return false
 		end
+		setAPStatus("Verify + Paint complete — renaming/next")
 		recordPasteSuccess(houseId, houseName, autoPasteSource == "filequeue" and "File Queue" or "Loaded House",
 			fileLabel)
 		deselectAutoPasteTarget(houseId)
