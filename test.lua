@@ -5290,8 +5290,8 @@ local function loadMain()
 		refreshPlayers()
 	end)
 
-	-- Wrapped in do/end so its locals don't count toward the 200-local limit of loadMain
-	do
+	-- Keep Pastebin UI in its own function so its locals use a separate Luau register frame.
+	local function initializePastebinTab()
 		local PastebinTab = Window:CreateTab("Pastebin", "clipboard")
 		local pastebinState = { devKey = "", username = "", password = "" }
 
@@ -5430,6 +5430,7 @@ local function loadMain()
 			end,
 		})
 	end
+	initializePastebinTab()
 
 	local function initializeFileManagementTabs()
 		local CreateFileTab = Window:CreateTab("Create File", "folder")
