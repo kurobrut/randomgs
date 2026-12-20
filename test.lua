@@ -6086,7 +6086,6 @@ local function loadMain()
 					pcall(function() scanDropdown:Refresh(options, true) end)
 					pcall(function() scanStatus:Set("Status: Complete — " .. #scanRows .. " house(s) found in this server. Other players' private furniture is not exposed unless the game streams an accessible interior.") end)
 					Rayfield:Notify({ Title = "Scan All Houses", Content = "Found " .. #scanRows .. " house(s) in this server.", Duration = 5 })
-				end)
 			end)
 		end
 
