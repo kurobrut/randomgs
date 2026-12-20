@@ -5342,38 +5342,34 @@ local function loadMain()
 			Callback = function() end,
 		})
 
-		local function LoadHouseFromPastebin(pasteValue)
-			local houseData, pasteIdOrErr = loadHouseDataFromPastebin(pasteValue)
-			if not houseData then
-				return Rayfield:Notify({ Title = "Error", Content = tostring(pasteIdOrErr), Duration = 4 })
-			end
-			savedhouse = houseData
-			local furniturecost = 0
-			for _, v in pairs(savedhouse.furniture or {}) do
-				if furnituresdb[v.id] then
-					furniturecost += furnituresdb[v.id]
-						.cost or 0
-				end
-			end
-			local texturecost = 0
-			for _, v in pairs(savedhouse.textures or {}) do
-				if texturesdb.walls[v.walls] then texturecost += texturesdb.walls[v.walls].cost or 0 end
-				if texturesdb.floors[v.floors] then texturecost += texturesdb.floors[v.floors].cost or 0 end
-			end
-			local t_count = counttextures(savedhouse.textures)
-			local amb = savedhouse.ambiance and "Yes" or "No"
-			local typ = savedhouse.building_type or "-"
-			task.spawn(setscaninfo, countfurnitures(savedhouse.furniture), furniturecost, t_count, texturecost, amb, typ)
-			Rayfield:Notify({ Title = "Success", Content = "House loaded from Pastebin", Duration = 3, Image =
-			"circle-check" })
-		end
-
 		PastebinTab:CreateInput({
 			Name = "Pastebin Link / ID",
 			PlaceholderText = "https://pastebin.com/xxxxxx or xxxxxx",
 			RemoveTextAfterFocusLost = true,
 			WaitTime = 2,
-			Callback = function(value) LoadHouseFromPastebin(value) end,
+			Callback = function(pasteValue)
+				local houseData, pasteIdOrErr = loadHouseDataFromPastebin(pasteValue)
+				if not houseData then
+					return Rayfield:Notify({ Title = "Error", Content = tostring(pasteIdOrErr), Duration = 4 })
+				end
+				savedhouse = houseData
+				local furniturecost = 0
+				for _, v in pairs(savedhouse.furniture or {}) do
+					if furnituresdb[v.id] then
+						furniturecost += furnituresdb[v.id].cost or 0
+					end
+				end
+				local texturecost = 0
+				for _, v in pairs(savedhouse.textures or {}) do
+					if texturesdb.walls[v.walls] then texturecost += texturesdb.walls[v.walls].cost or 0 end
+					if texturesdb.floors[v.floors] then texturecost += texturesdb.floors[v.floors].cost or 0 end
+				end
+				local t_count = counttextures(savedhouse.textures)
+				local amb = savedhouse.ambiance and "Yes" or "No"
+				local typ = savedhouse.building_type or "-"
+				task.spawn(setscaninfo, countfurnitures(savedhouse.furniture), furniturecost, t_count, texturecost, amb, typ)
+				Rayfield:Notify({ Title = "Success", Content = "House loaded from Pastebin", Duration = 3, Image = "circle-check" })
+			end,
 		})
 
 		PastebinTab:CreateButton({
