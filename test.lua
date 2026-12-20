@@ -613,8 +613,6 @@ local function loadMain()
 	local queueKaliremHouses
 	local processAutoList
 	local autoBuyQueuedHouses
-	local autoBuyAndFindQueuedHouse
-	local renameQueuedHouseAfterPaste
 	local autoBuyQueuedEnabled = false
 	local autoBuyQueuedRunning = false
 	local autoBuyQueuedToggle
@@ -1590,11 +1588,9 @@ local function loadMain()
 		Callback = function(value)
 			autoBuyQueuedEnabled = value
 			autoSaveAutoPasteConfig()
-			Rayfield:Notify({
-				Title = "Auto Buy Queue",
-				Content = value and "Enabled: one file at a time — buy, activate/enter, paste, verify, exit, then rename before the next file." or "Disabled: Auto Paste will use houses you already own.",
-				Duration = 4,
-			})
+			if value and #fileQueue > 0 and autoBuyQueuedHouses then
+				autoBuyQueuedHouses()
+			end
 		end,
 	})
 
@@ -1687,6 +1683,9 @@ local function loadMain()
 			rebuildQueueLabel()
 			setAPFileInfo()
 			autoSaveAutoPasteConfig()
+			if added > 0 and autoBuyQueuedEnabled and autoBuyQueuedHouses then
+				autoBuyQueuedHouses()
+			end
 			if added > 0 then
 				Rayfield:Notify({ Title = "File Queue", Content = added .. " file(s) added", Duration = 3 })
 			end
@@ -1757,6 +1756,9 @@ local function loadMain()
 			rebuildQueueLabel()
 			setAPFileInfo()
 			autoSaveAutoPasteConfig()
+			if autoBuyQueuedEnabled and autoBuyQueuedHouses then
+				autoBuyQueuedHouses()
+			end
 
 			Rayfield:Notify({
 				Title = "Pastebin Queue",
@@ -2659,7 +2661,7 @@ local function loadMain()
 			refreshOwnedHouses()
 			local candidateIds = kaliremAP.buildCandidateIds()
 
-			if #candidateIds == 0 and not (autoPasteSource == "filequeue" and autoBuyQueuedEnabled) then
+			if #candidateIds == 0 then
 				return Rayfield:Notify({
 					Title = "Auto Paste",
 					Content = kaliremAP.enabled
@@ -2732,47 +2734,27 @@ local function loadMain()
 						local fileEntry = fileQueue[fileIndex]
 						local currentProgress = math.min(progressIndex + 1, totalFiles)
 						local fileType = getFileHouseType(fileEntry.houseData)
-						local matchedId, houseName
-						if autoBuyQueuedEnabled then
-							setAPStatus("Buying house for " .. tostring(fileEntry.filename))
-							matchedId, houseName = autoBuyAndFindQueuedHouse(fileType)
-							if not matchedId then
-								Rayfield:Notify({ Title = "Auto Buy", Content = tostring(houseName), Duration = 6 })
-								setAutoPasteBoard("queue-" .. tostring(fileIndex), "failed", "Purchase failed: " .. tostring(fileEntry.filename))
-								progressIndex += 1
-								fileIndex += 1
-								continue
-							end
-							usedHouseIds[matchedId] = true
-							autoPasteSelections[matchedId] = houseName
-						else
-							matchedId = findMatchingHouse(fileType, candidateIds, usedHouseIds)
-							if not matchedId then
-								Rayfield:Notify({ Title = "Auto Paste", Content = "No matching owned house for " .. tostring(fileEntry.filename) .. " [" .. fileType .. "], skipping", Duration = 5 })
-								progressIndex += 1
-								fileIndex += 1
-								continue
-							end
-							houseName = autoPasteSelections[matchedId] or tostring(matchedId)
+						local matchedId = findMatchingHouse(fileType, candidateIds, usedHouseIds)
+
+						if not matchedId then
+							-- No compatible target was found; leave houses white/not-yet.
+							Rayfield:Notify({
+								Title = "Auto Paste",
+								Content = "No matching house for " ..
+									fileEntry.filename .. " [" .. fileType .. "], skipping",
+								Duration = 5,
+							})
+							progressIndex += 1
+							fileIndex += 1
+							continue
 						end
-						setAPProg(currentProgress .. "/" .. totalFiles .. " - " .. fileEntry.filename .. " -> " .. houseName)
+
+						local houseName = autoPasteSelections[matchedId] or tostring(matchedId)
+						setAPProg(currentProgress ..
+							"/" .. totalFiles .. " - " .. fileEntry.filename .. " -> " .. houseName)
 
 						local pasteResult = pasteIntoHouse(matchedId, houseName, fileEntry.houseData, autoPasteMode,
 							fileType, fileEntry.filename)
-						if pasteResult == true and autoBuyQueuedEnabled then
-							-- Pawify-style sequential batch: finish the current house completely
-							-- (paste/verification, exit, rename) before buying the next file's house.
-							if not renameQueuedHouseAfterPaste(matchedId) then
-								setAutoPasteBoard(matchedId, "partial", "Paste completed; rename not confirmed — queue kept")
-								Rayfield:Notify({
-									Title = "Auto Paste Paused",
-									Content = "The house was pasted, but its rename was not confirmed. The file stays in the queue; fix the rename and restart before continuing.",
-									Duration = 8,
-								})
-								autoPasteRunning = false
-								break
-							end
-						end
 						if pasteResult == true then
 							setAutoPasteBoard(matchedId, "pasted", "Pasted " .. tostring(fileEntry.filename))
 							progressIndex += 1
@@ -3081,80 +3063,6 @@ local function loadMain()
 
 			runRenameQueue()
 			return #newHouses
-		end
-
-	-- Sequential Auto Paste mode: buy exactly one matching house, wait for its
-	-- owned-house record, paste into it, then enqueue its rename after exiting.
-	autoBuyAndFindQueuedHouse = function(fileType)
-			if tostring(fileType) == "Tiny Home" then fileType = "micro_2023" end
-			local buyKind = nil
-			for dbKind, data in pairs(HouseDB) do
-				if type(data) ~= "table" or data.is_for_sale ~= true then continue end
-				local candidates = { data.kind, dbKind, data.building_type, data.type, data.name }
-				for _, candidate in ipairs(candidates) do
-					if candidate and (string.lower(tostring(candidate)) == string.lower(tostring(fileType))
-							or isExactSameHouseType(fileType, candidate)) then
-						buyKind = data.kind or dbKind
-						break
-					end
-				end
-				if buyKind then break end
-			end
-			if not buyKind then return nil, "No purchasable house matches " .. tostring(fileType) end
-
-			local before = {}
-			for _, house in pairs(ClientData.get("house_manager") or {}) do
-				if house.house_id then before[tostring(house.house_id)] = true end
-			end
-			local buyOk, buyErr = pcall(function()
-				return Router.get("HousingAPI/BuyHouseWithAddons")
-					:InvokeServer(buyKind, {}, Color3.fromRGB(255, 182, 193))
-			end)
-			if not buyOk then return nil, "Purchase failed: " .. tostring(buyErr) end
-
-			local started = tick()
-			local newHouse = nil
-			repeat
-				for _, house in pairs(ClientData.get("house_manager") or {}) do
-					if house.house_id and not before[tostring(house.house_id)] then
-						newHouse = house
-						break
-					end
-				end
-				if newHouse then break end
-				task.wait(0.4)
-			until tick() - started >= 15 or stopFlag or not autoPasteRunning
-			if not newHouse then return nil, "Purchase was not confirmed; no new owned house appeared" end
-			local actualType = newHouse.building_type or newHouse.house_type or newHouse.kind
-			if actualType and not isExactSameHouseType(fileType, actualType)
-				and not isExactSameHouseType(buyKind, actualType) then
-				return nil, "A new house appeared, but its type did not match the queued file (expected "
-					.. tostring(fileType) .. ", got " .. tostring(actualType) .. ")"
-			end
-			markFreshPurchase(newHouse.house_id)
-			return newHouse.house_id, tostring(newHouse.name or newHouse.house_id), buyKind
-		end
-
-		renameQueuedHouseAfterPaste = function(houseId)
-			local stillOwned = false
-			for _, house in pairs(ClientData.get("house_manager") or {}) do
-				if tostring(house.house_id) == tostring(houseId) then stillOwned = true break end
-			end
-			if not stillOwned then return false end
-			getNextKaliremNumber()
-			renameNextNumber += 1
-			local newName = "Kalirem " .. tostring(renameNextNumber)
-			enqueueHouseRename(houseId, newName)
-			Rayfield:Notify({ Title = "Rename queued", Content = newName, Duration = 2 })
-			runRenameQueue()
-			-- Keep the requested per-file order: do not buy the next house until
-			-- the current rename worker has finished its spaced request/verification.
-			local renameWaitStarted = tick()
-			while renameRunning and tick() - renameWaitStarted < 120 do
-				if stopFlag or not autoPasteRunning then break end
-				task.wait(0.25)
-			end
-			return not renameRunning
 		end
 
 	local function buyOneHouse(kind)
@@ -5290,10 +5198,12 @@ local function loadMain()
 		refreshPlayers()
 	end)
 
-	-- Keep Pastebin UI in its own function so its locals use a separate Luau register frame.
-	local function initializePastebinTab()
+	-- Wrapped in do/end so its locals don't count toward the 200-local limit of loadMain
+	do
 		local PastebinTab = Window:CreateTab("Pastebin", "clipboard")
-		local pastebinState = { devKey = "", username = "", password = "" }
+		local userPastebinDevKey = ""
+		local userPastebinUsername = ""
+		local userPastebinPassword = ""
 
 		PastebinTab:CreateLabel(
 			"TO GET DEV API KEY YOU NEED TO MAKE ACCOUNT ON PASTEBIN AFTER THAT GO TO https://pastebin.com/doc_api AND COPY YOUR DEV API KEY",
@@ -5309,30 +5219,30 @@ local function loadMain()
 			Callback = function(value)
 				value = tostring(value):gsub("%s+", ""):gsub("YouruniquedeveloperAPIkey:", ""):gsub(
 					"Your%w+developer%w+API%w+key:", "")
-				pastebinState.devKey = value
+				userPastebinDevKey = value
 			end,
 		})
 		PastebinTab:CreateInput({
 			Name = "Pastebin Username",
 			PlaceholderText = "Your Pastebin username",
 			RemoveTextAfterFocusLost = false,
-			Callback = function(value) pastebinState.username = value end,
+			Callback = function(value) userPastebinUsername = value end,
 		})
 		PastebinTab:CreateInput({
 			Name = "Pastebin Password",
 			PlaceholderText = "Your Pastebin password",
 			RemoveTextAfterFocusLost = false,
-			Callback = function(value) pastebinState.password = value end,
+			Callback = function(value) userPastebinPassword = value end,
 		})
 
-		PastebinTab.pasteNameInput = PastebinTab:CreateInput({
+		local pasteNameInput = PastebinTab:CreateInput({
 			Name = "House Name for Pastebin",
 			PlaceholderText = "Enter house name (optional)",
 			RemoveTextAfterFocusLost = false,
 			Callback = function() end,
 		})
 
-		PastebinTab.LoadHouseFromPastebin = function(pasteValue)
+		local function LoadHouseFromPastebin(pasteValue)
 			local houseData, pasteIdOrErr = loadHouseDataFromPastebin(pasteValue)
 			if not houseData then
 				return Rayfield:Notify({ Title = "Error", Content = tostring(pasteIdOrErr), Duration = 4 })
@@ -5363,7 +5273,7 @@ local function loadMain()
 			PlaceholderText = "https://pastebin.com/xxxxxx or xxxxxx",
 			RemoveTextAfterFocusLost = true,
 			WaitTime = 2,
-			Callback = function(value) PastebinTab.LoadHouseFromPastebin(value) end,
+			Callback = function(value) LoadHouseFromPastebin(value) end,
 		})
 
 		PastebinTab:CreateButton({
@@ -5372,7 +5282,7 @@ local function loadMain()
 				if not savedhouse then
 					return Rayfield:Notify({ Title = "Error", Content = "No house has been scanned or loaded", Duration = 3 })
 				end
-				if #pastebinState.devKey < 20 or not pastebinState.devKey:match("^[%w]+$") then
+				if #userPastebinDevKey < 20 or not userPastebinDevKey:match("^[%w]+$") then
 					return Rayfield:Notify({
 						Title = "Invalid API Key",
 						Content =
@@ -5415,13 +5325,13 @@ local function loadMain()
 				local serializableHouse = serializeAutoPasteValue(clean_house)
 				local ok, encoded = pcall(function() return HttpService:JSONEncode(serializableHouse) end)
 				if not ok then return Rayfield:Notify({ Title = "Error", Content = "Failed to encode house data", Duration = 3 }) end
-				local apiUserKey, loginErr = getUserKey(pastebinState.devKey, pastebinState.username, pastebinState.password)
+				local apiUserKey, loginErr = getUserKey(userPastebinDevKey, userPastebinUsername, userPastebinPassword)
 				if not apiUserKey and loginErr ~= "NO_LOGIN" then
 					Rayfield:Notify({ Title = "Warning", Content = "Pastebin login failed; posting as guest", Duration = 3 })
 				end
-				local inputtedName = PastebinTab.pasteNameInput.CurrentValue or ""
+				local inputtedName = pasteNameInput.CurrentValue or ""
 				local pasteName = "CubixHouse" .. (inputtedName ~= "" and "_" .. inputtedName or "")
-				local result, err = createPaste(encoded, pasteName, pastebinState.devKey, apiUserKey)
+				local result, err = createPaste(encoded, pasteName, userPastebinDevKey, apiUserKey)
 				if err or not result then
 					return Rayfield:Notify({ Title = "Pastebin Error", Content = tostring(err or result), Duration = 6 })
 				end
@@ -5430,7 +5340,6 @@ local function loadMain()
 			end,
 		})
 	end
-	initializePastebinTab()
 
 	local function initializeFileManagementTabs()
 		local CreateFileTab = Window:CreateTab("Create File", "folder")
