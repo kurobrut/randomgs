@@ -883,14 +883,24 @@ end
 --// CONTROL
 
 local function StopTrade(message, showNotice)
+    -- Stop the worker immediately so no further requests are sent.
     autoTrade = false
     tradeGeneration += 1
 
     State.RequestSent = false
+    State.RequestTime = 0
+    State.LastTradeKey = nil
 
+    -- Update Rayfield outside the trade worker. Some Rayfield builds
+    -- do not reliably redraw a toggle when Set(false) is called inline
+    -- from the same task that is processing the trade.
     if TradeToggle then
-        pcall(function()
-            TradeToggle:Set(false)
+        task.defer(function()
+            if TradeToggle then
+                pcall(function()
+                    TradeToggle:Set(false)
+                end)
+            end
         end)
     end
 
@@ -908,8 +918,12 @@ local function StopEveryone()
     everyoneGeneration += 1
 
     if EveryoneToggle then
-        pcall(function()
-            EveryoneToggle:Set(false)
+        task.defer(function()
+            if EveryoneToggle then
+                pcall(function()
+                    EveryoneToggle:Set(false)
+                end)
+            end
         end)
     end
 end
@@ -922,7 +936,8 @@ local function FinishTrade(reason)
         State.CompletedTrades
     )
 
-    StopTrade()
+    -- Use the same stop path as manual/error stops, including the UI reset.
+    StopTrade(message, false)
 
     Notify(
         "Trading Complete!",
