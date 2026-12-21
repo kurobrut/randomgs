@@ -295,6 +295,7 @@ local function loadMain()
 
 	local pastehousefast
 	local pastehouseslow
+	local verifyAndFix
 	local IgnoreTypeCheck
 	local Pastetextures
 
@@ -612,12 +613,7 @@ local function loadMain()
 	local autoListAfterPaste = false
 	local queueKaliremHouses
 	local processAutoList
-	local autoBuyQueuedHouses
-	local autoBuyQueuedEnabled = false
-	local autoBuyQueuedRunning = false
-	local autoBuyQueuedToggle
-	local pendingAutoPasteRenameIds = {}
-	local finalizeAutoPasteHouseRename
+	local buyHouseForQueue
 	local autoTradeEnabled = false
 	local selectedPlayer = nil
 	local autoAcceptToggle
@@ -1246,12 +1242,12 @@ local function loadMain()
 				Instance.new("UICorner", removeButton).CornerRadius = UDim.new(0, 6)
 				removeButton.MouseButton1Click:Connect(function()
 					-- Avoid changing indices while an active paste/buy task uses the queue.
-					if autoPasteRunning or autoBuyQueuedRunning then
+					if autoPasteRunning then
 						pcall(function()
 							Rayfield:Notify({
 								Title = "File Queue",
 								Content =
-								"Stop Auto Paste / Auto Buy before removing queue entries.",
+								"Stop Auto Paste before removing queue entries.",
 								Duration = 4
 							})
 						end)
@@ -1584,18 +1580,6 @@ local function loadMain()
 		end,
 	})
 
-	autoBuyQueuedToggle = AutoPasteTab:CreateToggle({
-		Name = "Auto Buy Queued Houses",
-		CurrentValue = false,
-		Callback = function(value)
-			autoBuyQueuedEnabled = value
-			autoSaveAutoPasteConfig()
-			if value and #fileQueue > 0 and autoBuyQueuedHouses then
-				autoBuyQueuedHouses()
-			end
-		end,
-	})
-
 	AutoPasteTab:CreateSection("File Queue")
 
 	AutoPasteTab:CreateInput({
@@ -1685,9 +1669,6 @@ local function loadMain()
 			rebuildQueueLabel()
 			setAPFileInfo()
 			autoSaveAutoPasteConfig()
-			if added > 0 and autoBuyQueuedEnabled and autoBuyQueuedHouses then
-				autoBuyQueuedHouses()
-			end
 			if added > 0 then
 				Rayfield:Notify({ Title = "File Queue", Content = added .. " file(s) added", Duration = 3 })
 			end
@@ -1758,9 +1739,6 @@ local function loadMain()
 			rebuildQueueLabel()
 			setAPFileInfo()
 			autoSaveAutoPasteConfig()
-			if autoBuyQueuedEnabled and autoBuyQueuedHouses then
-				autoBuyQueuedHouses()
-			end
 
 			Rayfield:Notify({
 				Title = "Pastebin Queue",
@@ -2034,63 +2012,6 @@ local function loadMain()
 	autoPasteFileInfo = AutoPasteTab:CreateLabel("File Queue: 0 file(s)", "list")
 	autoPasteQueueCostLabel = AutoPasteTab:CreateLabel("Queued Total Cost: $0", "list")
 
-	-- Pawify-style per-house progress board. Status symbols carry the colour:
-	-- green = pasted, red = failed, white = not yet, yellow = partial/interrupted.
-	AutoPasteTab:CreateSection("House Paste Progress")
-	local autoPasteBoardLabel = AutoPasteTab:CreateLabel(
-		"🟢 0 pasted   🟡 0 partial   ⚪ 0 not yet   🔴 0 failed\\nNo paste run yet.",
-		"clipboard-list"
-	)
-	local autoPasteBoardRows = {}
-
-	local function refreshAutoPasteBoard()
-		local counts = { pasted = 0, partial = 0, pending = 0, failed = 0 }
-		local lines = {}
-		for _, row in ipairs(autoPasteBoardRows) do
-			counts[row.state] = (counts[row.state] or 0) + 1
-			local icon = row.state == "pasted" and "🟢"
-				or row.state == "partial" and "🟡"
-				or row.state == "failed" and "🔴" or "⚪"
-			table.insert(lines, icon .. " " .. tostring(row.name) .. "  —  " .. tostring(row.detail or row.state))
-		end
-		local header = ("🟢 %d pasted   🟡 %d partial   ⚪ %d not yet   🔴 %d failed"):format(
-			counts.pasted, counts.partial, counts.pending, counts.failed
-		)
-		pcall(function() autoPasteBoardLabel:Set(header .. (#lines > 0 and ("\\n" .. table.concat(lines, "\\n")) or "")) end)
-	end
-
-	local function resetAutoPasteBoard(ids)
-		table.clear(autoPasteBoardRows)
-		for _, houseId in ipairs(ids or {}) do
-			table.insert(autoPasteBoardRows, {
-				id = tostring(houseId),
-				name = tostring(autoPasteSelections[houseId] or houseId),
-				state = "pending",
-				detail = "Not started",
-			})
-		end
-		refreshAutoPasteBoard()
-	end
-
-	local function setAutoPasteBoard(houseId, state, detail)
-		local key = tostring(houseId)
-		for _, row in ipairs(autoPasteBoardRows) do
-			if row.id == key then
-				row.state = state
-				row.detail = detail or state
-				refreshAutoPasteBoard()
-				return
-			end
-		end
-		table.insert(autoPasteBoardRows, {
-			id = key,
-			name = tostring(autoPasteSelections[houseId] or houseId),
-			state = state,
-			detail = detail or state,
-		})
-		refreshAutoPasteBoard()
-	end
-
 	local function setAPStatus(s) pcall(function() autoPasteStatus:Set("Status: " .. s) end) end
 	local function setAPProg(s) pcall(function() autoPasteProgress:Set("Progress: " .. s) end) end
 
@@ -2114,44 +2035,6 @@ local function loadMain()
 			interiors.enter("housing", "MainDoor", { house_owner = Players.LocalPlayer })
 		end)
 		return ok, err
-	end
-
-	-- Pawify-style readiness gate: confirm the correct interior, subscribe when
-	-- needed, then allow a short server-settle period before furniture operations.
-	local function waitForHouseReady(targetId, timeout, safetyCheck)
-		timeout = timeout or 25
-		local function stopped()
-			return stopFlag or (safetyCheck and not safetyCheck())
-		end
-		local function currentInterior()
-			local ok, interior = pcall(function()
-				return ClientData.get("house_interior")
-			end)
-			if ok and type(interior) == "table" then return interior end
-			return nil
-		end
-		local interior = currentInterior()
-		if not (interior and tostring(interior.house_id) == tostring(targetId)) then
-			local api = ReplicatedStorage:FindFirstChild("API")
-			local subscribe = api and api:FindFirstChild("HousingAPI/SubscribeToHouse")
-			if subscribe then
-				pcall(function() subscribe:FireServer(Players.LocalPlayer) end)
-			end
-		end
-		local started = tick()
-		while tick() - started < timeout do
-			if stopped() then return false, "Stopped while waiting for house readiness" end
-			interior = currentInterior()
-			if interior and tostring(interior.house_id) == tostring(targetId) then
-				task.wait(0.25)
-				local confirmed = currentInterior()
-				if confirmed and tostring(confirmed.house_id) == tostring(targetId) then
-					return true, confirmed
-				end
-			end
-			task.wait(0.15)
-		end
-		return false, "Timed out waiting for the correct house interior to become ready"
 	end
 
 	function kaliremAP.loadHouseBeforeEntering(houseId, houseName, safetyCheck)
@@ -2330,83 +2213,6 @@ local function loadMain()
 			"Preflight passed: " .. count .. " available furniture; skipped " .. skipped .. "; estimated $" .. cost
 	end
 
-
-	-- Pawify-style outside check: read only the owned target house and compare
-	-- saved furniture IDs/poses/scale/colors. Textures are not exposed by this
-	-- outside read, so layouts with saved textures still enter and run paint.
-	local function autoPasteLayoutAlreadyPresent(houseId, houseData)
-		if type(houseData) ~= "table" or type(houseData.furniture) ~= "table" then
-			return false, "invalid_layout"
-		end
-		if type(houseData.textures) == "table" and next(houseData.textures) ~= nil
-			and Pastetextures and Pastetextures.CurrentValue then
-			return false, "textures_need_interior_check"
-		end
-		local api = ReplicatedStorage:FindFirstChild("API")
-		local getFurniture = api and api:FindFirstChild("HousingAPI/GetFurnitureWithinHouse")
-		if not getFurniture then return false, "outside_reader_unavailable" end
-		local ok, reply = pcall(function()
-			return getFurniture:InvokeServer(houseId)
-		end)
-		if not ok or type(reply) ~= "table" then return false, "outside_read_failed" end
-
-		local current = {}
-		for _, wrapped in pairs(reply) do
-			local item = type(wrapped) == "table" and (wrapped.data or wrapped) or nil
-			if type(item) == "table" and item.id then table.insert(current, item) end
-		end
-		local function closeCFrame(a, b)
-			if typeof(a) ~= "CFrame" and type(a) == "table" then
-				local good, converted = pcall(function() return CFrame.new(table.unpack(a)) end)
-				if good then a = converted end
-			end
-			if typeof(b) ~= "CFrame" and type(b) == "table" then
-				local good, converted = pcall(function() return CFrame.new(table.unpack(b)) end)
-				if good then b = converted end
-			end
-			if typeof(a) ~= "CFrame" or typeof(b) ~= "CFrame" then return false end
-			local ac, bc = {a:GetComponents()}, {b:GetComponents()}
-			for i = 1, 12 do
-				if math.abs((ac[i] or 0) - (bc[i] or 0)) > 0.035 then return false end
-			end
-			return true
-		end
-		local function sameValue(a, b)
-			if type(a) ~= "table" or type(b) ~= "table" then return a == b end
-			for k, v in pairs(a) do
-				if type(v) == "number" and type(b[k]) == "number" then
-					if math.abs(v - b[k]) > 0.01 then return false end
-				elseif type(v) == "table" then
-					if not sameValue(v, b[k]) then return false end
-				elseif v ~= b[k] then return false end
-			end
-			for k in pairs(b) do if a[k] == nil then return false end end
-			return true
-		end
-
-		local matched = 0
-		local used = {}
-		local expected = 0
-		for _, saved in pairs(houseData.furniture) do
-			if type(saved) == "table" and saved.id then
-				expected += 1
-				for index, live in ipairs(current) do
-					if not used[index] and live.id == saved.id
-						and closeCFrame(live.cframe, saved.cframe)
-						and (live.scale == saved.scale or (live.scale == nil and saved.scale == nil))
-						and sameValue(live.colors or {}, saved.colors or {}) then
-						used[index] = true
-						matched += 1
-						break
-					end
-				end
-			end
-		end
-		return expected > 0 and matched == expected, {
-			matched = matched, expected = expected, current = #current
-		}
-	end
-
 	local function pasteIntoHouse(houseId, houseName, houseData, mode, expectedType, fileLabel)
 		local mutationStarted = false
 		local safetyStopped = false
@@ -2456,27 +2262,6 @@ local function loadMain()
 
 		if not checkTargetName() then return false end
 
-		setAPStatus("Checking house layout")
-		local alreadyBuilt, checkInfo = autoPasteLayoutAlreadyPresent(houseId, houseData)
-		if alreadyBuilt then
-			Rayfield:Notify({
-				Title = "Auto Paste",
-				Content = houseName .. " already has the complete layout. Skipping paste.",
-				Duration = 4,
-			})
-			recordPasteSuccess(houseId, houseName,
-				autoPasteSource == "filequeue" and "File Queue" or "Loaded House", fileLabel)
-			deselectAutoPasteTarget(houseId)
-			autoSaveAutoPasteConfig()
-			return true
-		elseif type(checkInfo) == "table" then
-			print(string.format("[Auto Paste] Outside check %s: %d/%d matching pieces (%d total)",
-				tostring(houseName), checkInfo.matched or 0, checkInfo.expected or 0, checkInfo.current or 0))
-		else
-			print("[Auto Paste] Outside check unavailable for " .. tostring(houseName)
-				.. "; continuing with normal enter/readiness checks (" .. tostring(checkInfo) .. ")")
-		end
-
 		local readOk, existingInterior = pcall(function() return cd.get("house_interior") end)
 		local alreadyInside = readOk and existingInterior and tostring(existingInterior.house_id) == tostring(houseId)
 		local loaded, loadErr = true, nil
@@ -2499,7 +2284,7 @@ local function loadMain()
 			task.wait(1)
 		end
 
-		setAPStatus("Enter — " .. tostring(houseName))
+		setAPStatus("Entering house")
 		Rayfield:Notify({ Title = "Auto Paste", Content = "Entering loaded house: " .. houseName, Duration = 3 })
 
 		local inside = alreadyInside == true
@@ -2537,20 +2322,7 @@ local function loadMain()
 			return false
 		end
 
-		setAPStatus("Waiting for house readiness")
-		local ready, readyResult = waitForHouseReady(houseId, 25, checkTargetName)
-		if not ready then
-			Rayfield:Notify({
-				Title = "Auto Paste",
-				Content = "House was not ready: " .. tostring(readyResult)
-					.. "\nNothing was cleared or pasted.",
-				Duration = 7,
-			})
-			exitCurrentHouse()
-			return false
-		end
-
-		setAPStatus("Paste — preparing " .. tostring(houseName))
+		setAPStatus("Preparing paste")
 
 		local actualType = getCurrentHouseType()
 		if actualType then ownedHouseTypeMap[houseId] = actualType end
@@ -2575,8 +2347,12 @@ local function loadMain()
 			return false
 		end
 
+		local saved = pasteCheckpoint
+		local resume = saved ~= nil and saved.state == "pasting" and tostring(saved.house_id) == tostring(houseId)
+			and saved.file == tostring(fileLabel) and countFurniture(cd.get("house_interior")) > 0
+
 		local safe, safeReason = preflightHousePaste(houseId, houseData)
-		if not safe then
+		if not safe and not resume then
 			setAPStatus("Preflight blocked")
 			Rayfield:Notify({ Title = "Pre-Paste Safety Check", Content = safeReason .. "\nHouse unchanged; queue kept.", Duration = 8 })
 			exitCurrentHouse()
@@ -2584,7 +2360,7 @@ local function loadMain()
 		end
 
 		local checkpoint = pasteCheckpoint
-		if checkpoint and checkpoint.state ~= "idle" and tostring(checkpoint.house_id) == tostring(houseId) then
+		if not resume and checkpoint and checkpoint.state ~= "idle" and tostring(checkpoint.house_id) == tostring(houseId) then
 			local okCount, current = pcall(function() return cd.get("house_interior") end)
 			if not okCount or not current then return false end
 			local currentCount = countFurniture(current)
@@ -2599,6 +2375,7 @@ local function loadMain()
 				return false
 			end
 		end
+		if not resume then
 		persistCheckpoint({
 			state = "clearing",
 			house_id = tostring(houseId),
@@ -2623,16 +2400,17 @@ local function loadMain()
 			exitCurrentHouse()
 			return false
 		end
+		end
 
 		persistCheckpoint({
 			state = "pasting",
+			file = tostring(fileLabel),
 			house_id = tostring(houseId),
 			house_name = houseName,
 			started_at = os
 				.time(),
 			source_count = countFurniture(houseData)
 		})
-		setAPStatus("Paste — applying furniture")
 		local monitoring = true
 		task.spawn(function()
 			while monitoring do
@@ -2641,6 +2419,7 @@ local function loadMain()
 			end
 		end)
 		local callOk, pasteOk = pcall(function()
+			if resume then return false end
 			if mode == "slow" then
 				return pastehouseslow(houseData, checkTargetName)
 			end
@@ -2652,8 +2431,18 @@ local function loadMain()
 			pasteOk = false
 		end
 		if not checkTargetName() then pasteOk = false end
+		if checkTargetName() then
+			setAPStatus("Checking paste")
+			local checkOk, good, why = pcall(verifyAndFix, houseData, pasteOk == true, checkTargetName)
+			pasteOk = checkOk and good == true
+			if not pasteOk then
+				warn("[Auto Paste] Check failed: " .. tostring(checkOk and why or good))
+				Rayfield:Notify({ Title = "Paste Check", Content = tostring(checkOk and why or good), Duration = 8 })
+			end
+		end
+
 		if pasteOk ~= true then
-			Rayfield:Notify({ Title = "Auto Paste", Content = "Paste/verify/paint failed for " .. houseName .. "; queue item kept", Duration = 5 })
+			Rayfield:Notify({ Title = "Auto Paste", Content = "Paste failed for " .. houseName .. "; queue item kept", Duration = 5 })
 			exitCurrentHouse()
 			return false
 		end
@@ -2661,7 +2450,6 @@ local function loadMain()
 			exitCurrentHouse()
 			return false
 		end
-		setAPStatus("Verify + Paint complete — renaming/next")
 		recordPasteSuccess(houseId, houseName, autoPasteSource == "filequeue" and "File Queue" or "Loaded House",
 			fileLabel)
 		deselectAutoPasteTarget(houseId)
@@ -2760,43 +2548,10 @@ local function loadMain()
 				})
 			end
 
-			-- In File Queue mode, Start performs the queued purchases first, then
-			-- continues into the normal check/enter/paste runner.
-			if autoPasteSource == "filequeue" then
-				autoPasteRunning = true
-				stopFlag = false
-				setAPStatus("Buying queued house types...")
-				autoBuyQueuedEnabled = true
-				if autoBuyQueuedHouses then autoBuyQueuedHouses() end
-				while autoBuyQueuedRunning and autoPasteRunning and not stopFlag do
-					task.wait(0.25)
-				end
-				if stopFlag or not autoPasteRunning then
-					setAPStatus("Stopped during Auto Buy")
-					return
-				end
-				autoPasteRunning = false
-				autoBuyQueuedEnabled = false
-				if autoBuyQueuedToggle then pcall(function() autoBuyQueuedToggle:Set(false) end) end
-			end
-
 			refreshOwnedHouses()
-			if autoPasteSource == "filequeue" then
-				-- Add owned houses whose exact type is represented in the queue.
-				-- The queue runner still consumes at most one house per file entry.
-				for houseId, ownedType in pairs(ownedHouseTypeMap) do
-					for _, queuedEntry in ipairs(fileQueue) do
-						local queuedType = getFileHouseType(queuedEntry.houseData)
-						if isExactSameHouseType(queuedType, ownedType) then
-							autoPasteSelections[houseId] = ownedHouseLabelById[houseId] or tostring(houseId)
-							break
-						end
-					end
-				end
-			end
 			local candidateIds = kaliremAP.buildCandidateIds()
 
-			if #candidateIds == 0 then
+			if autoPasteSource == "loaded" and #candidateIds == 0 then
 				return Rayfield:Notify({
 					Title = "Auto Paste",
 					Content = kaliremAP.enabled
@@ -2822,7 +2577,6 @@ local function loadMain()
 
 			autoPasteRunning = true
 			stopFlag = false
-			resetAutoPasteBoard(candidateIds)
 
 			task.spawn(function()
 				setAPStatus("Running")
@@ -2845,81 +2599,36 @@ local function loadMain()
 							expectedType = getSavedHouseExactType(savedhouse)
 						end
 						setAPProg(i .. "/" .. total .. " - " .. houseName)
-						local pasteResult = pasteIntoHouse(houseId, houseName, savedhouse, autoPasteMode, expectedType, "Loaded House")
-						if pasteResult == true then
-							setAutoPasteBoard(houseId, "pasted", "Paste completed")
+						if pasteIntoHouse(houseId, houseName, savedhouse, autoPasteMode, expectedType, "Loaded House") == true then
 							Rayfield:Notify({ Title = "Auto Paste", Content = houseName .. " done", Duration = 2 })
-						else
-							local cp = pasteCheckpoint
-							local wasPartial = type(cp) == "table"
-								and tostring(cp.house_id) == tostring(houseId)
-								and (cp.state == "clearing" or cp.state == "pasting")
-							setAutoPasteBoard(houseId, wasPartial and "partial" or "failed",
-								wasPartial and "Interrupted — partial work may remain" or "Paste failed")
 						end
 						task.wait(1)
 					end
 				elseif autoPasteSource == "filequeue" then
-					local usedHouseIds = {}
-					local totalFiles = #fileQueue
-					local fileIndex = 1
-					local progressIndex = 0
+					local total, done = #fileQueue, 0
+					while #fileQueue > 0 and autoPasteRunning and not stopFlag do
+						local entry = fileQueue[1]
+						setAPProg((done + 1) .. "/" .. total .. " - " .. entry.filename)
+						setAPStatus("Buying house")
 
-					while fileIndex <= #fileQueue and autoPasteRunning and not stopFlag do
-						local fileEntry = fileQueue[fileIndex]
-						local currentProgress = math.min(progressIndex + 1, totalFiles)
-						local fileType = getFileHouseType(fileEntry.houseData)
-						local matchedId = findMatchingHouse(fileType, candidateIds, usedHouseIds)
-
-						if not matchedId then
-							-- No compatible target was found; leave houses white/not-yet.
-							Rayfield:Notify({
-								Title = "Auto Paste",
-								Content = "No matching house for " ..
-									fileEntry.filename .. " [" .. fileType .. "], skipping",
-								Duration = 5,
-							})
-							progressIndex += 1
-							fileIndex += 1
-							continue
+						local ok, houseId, info = pcall(buyHouseForQueue, entry.houseData)
+						local result = false
+						if ok and houseId then
+							result = pasteIntoHouse(houseId, info, entry.houseData, autoPasteMode,
+								getFileHouseType(entry.houseData), entry.filename)
 						end
 
-						local houseName = autoPasteSelections[matchedId] or tostring(matchedId)
-						setAPProg(currentProgress ..
-							"/" .. totalFiles .. " - " .. fileEntry.filename .. " -> " .. houseName)
-
-						local pasteResult = pasteIntoHouse(matchedId, houseName, fileEntry.houseData, autoPasteMode,
-							fileType, fileEntry.filename)
-						if pasteResult == true then
-							if finalizeAutoPasteHouseRename then finalizeAutoPasteHouseRename(matchedId) end
-							setAutoPasteBoard(matchedId, "pasted", "Pasted " .. tostring(fileEntry.filename))
-							progressIndex += 1
-							usedHouseIds[matchedId] = true
-
-							local removedOk = removeCompletedQueueEntry(fileEntry, fileIndex)
-							if not removedOk then
-								warn("[Auto Paste] Paste succeeded but queue removal failed for " ..
-									tostring(fileEntry.filename))
-							end
-							Rayfield:Notify({
-								Title = "Auto Paste",
-								Content = fileEntry.filename .. " -> " .. houseName .. " done",
-								Duration = 3,
-							})
-						elseif pasteResult == "type_mismatch" then
-							setAutoPasteBoard(matchedId, "failed", "House type mismatch")
-							usedHouseIds[matchedId] = true
-						else
-							local cp = pasteCheckpoint
-							local wasPartial = type(cp) == "table"
-								and tostring(cp.house_id) == tostring(matchedId)
-								and (cp.state == "clearing" or cp.state == "pasting")
-							setAutoPasteBoard(matchedId, wasPartial and "partial" or "failed",
-								wasPartial and "Interrupted — partial work may remain" or ("Failed: " .. tostring(fileEntry.filename)))
-							progressIndex += 1
-							fileIndex += 1
+						if result ~= true then
+							local reason = (not ok and tostring(houseId)) or (not houseId and info) or "Paste did not finish"
+							Rayfield:Notify({ Title = "Auto Paste", Content = "Queue stopped: " .. tostring(reason), Duration = 8 })
+							stopFlag = true
+							autoListAfterPaste = false -- so an unfinished house isn't traded
+							break
 						end
 
+						done += 1
+						removeCompletedQueueEntry(entry, 1)
+						Rayfield:Notify({ Title = "Auto Paste", Content = entry.filename .. " -> " .. info .. " done", Duration = 3 })
 						task.wait(1)
 					end
 				end
@@ -2950,10 +2659,6 @@ local function loadMain()
 			autoSaveAutoPasteConfig()
 			setAPStatus("Stopped")
 			setAPProg("-")
-			local cp = pasteCheckpoint
-			if type(cp) == "table" and cp.house_id then
-				setAutoPasteBoard(cp.house_id, "partial", "Stopped during " .. tostring(cp.state or "paste"))
-			end
 			Rayfield:Notify({ Title = "Auto Paste", Content = "Stopped", Duration = 3 })
 		end,
 	})
@@ -3045,178 +2750,45 @@ local function loadMain()
 		end
 	end
 
-		-- Pawify-inspired rename queue:
-		-- * one rename request at a time, spaced 13 seconds apart;
-		-- * reserve sequential names immediately so rapid purchases cannot collide;
-		-- * wait 25 seconds after a pass, then re-check and retry masked names up to 3 rounds.
-		local renameQueue = {}
-		local renameWanted = {}
-		local renameRunning = false
-		local renameLastAt = -math.huge
-		local renameNextNumber = nil
-		local RENAME_GAP = 13
-		local RENAME_VERIFY_WAIT = 25
-		local RENAME_RETRY_ROUNDS = 3
-
-		local function getNextKaliremNumber()
-			if renameNextNumber ~= nil then
-				return renameNextNumber
-			end
-
-			local highest = 0
+	local function autoRenameNewHouse(before, timeout)
+		timeout = timeout or 8
+		local started = tick()
+		local newHouses = {}
+		repeat
+			table.clear(newHouses)
 			for _, house in pairs(ClientData.get("house_manager") or {}) do
-				local n = tonumber(string.match(tostring(house.name or ""), "^Kalirem (%d+)$")) or 0
-				if n > highest then highest = n end
-			end
-			renameNextNumber = highest
-			return highest
-		end
-
-		local function enqueueHouseRename(houseId, name)
-			renameWanted[houseId] = name
-			-- Prevent duplicate queue entries for the same house.
-			for _, entry in ipairs(renameQueue) do
-				if entry.houseId == houseId then
-					entry.name = name
-					return
+				if not before[house.house_id] then
+					table.insert(newHouses, house)
 				end
 			end
-			table.insert(renameQueue, { houseId = houseId, name = name })
+			if #newHouses > 0 then break end
+			task.wait(0.4)
+		until tick() - started >= timeout
+
+		if #newHouses == 0 then return 0 end
+
+		local maxNumber = 0
+		for _, house in pairs(ClientData.get("house_manager") or {}) do
+			local n = tonumber(string.match(tostring(house.name or ""), "^Kalirem (%d+)$")) or 0
+			if n > maxNumber then maxNumber = n end
 		end
 
-		local function runRenameQueue()
-			if renameRunning then return end
-			renameRunning = true
-
-			task.spawn(function()
-				while #renameQueue > 0 do
-					local entry = table.remove(renameQueue, 1)
-					local waitForGap = RENAME_GAP - (os.clock() - renameLastAt)
-					if waitForGap > 0 then
-						task.wait(waitForGap)
-					end
-
-					local current = getOwnedHouseById(entry.houseId)
-					if current then
-						local ok, err = pcall(function()
-							Router.get("HousingAPI/RenameHouse"):FireServer(entry.houseId, entry.name)
-						end)
-						renameLastAt = os.clock()
-						if ok then
-							print("[Cubix] Rename queued:", tostring(entry.houseId), entry.name)
-						else
-							warn("[Cubix] Rename request failed:", tostring(entry.houseId), tostring(err))
-						end
-					else
-						warn("[Cubix] Skipped rename; house is no longer owned:", tostring(entry.houseId))
-					end
-				end
-
-				-- Pawify's delayed verification avoids treating the immediate cached
-				-- name as final; Roblox may later replace a throttled name with #####.
-				task.wait(RENAME_VERIFY_WAIT)
-				for round = 1, RENAME_RETRY_ROUNDS do
-					local bad = {}
-					for _, house in pairs(ClientData.get("house_manager") or {}) do
-						local wanted = renameWanted[house.house_id]
-						if wanted and house.name ~= wanted then
-							table.insert(bad, house.house_id)
-						end
-					end
-
-					if #bad == 0 then
-						print("[Cubix] All queued house names verified.")
-						break
-					end
-
-					if round == RENAME_RETRY_ROUNDS then
-						warn("[Cubix] Rename verification ended with", #bad, "house(s) still masked or incorrect.")
-						break
-					end
-
-					warn("[Cubix] Rename verification round", round, "retrying", #bad, "house(s).")
-					for _, houseId in ipairs(bad) do
-						enqueueHouseRename(houseId, renameWanted[houseId])
-					end
-
-					while #renameQueue > 0 do
-						local entry = table.remove(renameQueue, 1)
-						local waitForGap = RENAME_GAP - (os.clock() - renameLastAt)
-						if waitForGap > 0 then task.wait(waitForGap) end
-
-						if getOwnedHouseById(entry.houseId) then
-							local ok, err = pcall(function()
-								Router.get("HousingAPI/RenameHouse"):FireServer(entry.houseId, entry.name)
-							end)
-							renameLastAt = os.clock()
-							if not ok then
-								warn("[Cubix] Rename retry failed:", tostring(entry.houseId), tostring(err))
-							end
-						end
-					end
-					task.wait(RENAME_VERIFY_WAIT)
-				end
-
-				renameRunning = false
-				-- A purchase may have queued another rename as verification ended.
-				if #renameQueue > 0 then
-					runRenameQueue()
-				end
+		for _, house in ipairs(newHouses) do
+			-- Only purchase-confirmed new house IDs bypass old completion records.
+			markFreshPurchase(house.house_id)
+			maxNumber += 1
+			local newName = "Kalirem " .. maxNumber
+			local ok = pcall(function()
+				Router.get("HousingAPI/RenameHouse"):FireServer(house.house_id, newName)
 			end)
-		end
-
-		local function autoRenameNewHouse(before, timeout)
-			timeout = timeout or 8
-			local started = tick()
-			local newHouses = {}
-			repeat
-				table.clear(newHouses)
-				for _, house in pairs(ClientData.get("house_manager") or {}) do
-					if house.house_id and not before[house.house_id] then
-						table.insert(newHouses, house)
-					end
-				end
-				if #newHouses > 0 then break end
-				task.wait(0.4)
-			until tick() - started >= timeout
-
-			if #newHouses == 0 then return 0 end
-
-			-- Stable ordering makes multi-house purchases receive predictable numbers.
-			table.sort(newHouses, function(a, b)
-				return tostring(a.house_id) < tostring(b.house_id)
-			end)
-
-			getNextKaliremNumber()
-			for _, house in ipairs(newHouses) do
-				-- Only purchase-confirmed new house IDs bypass old completion records.
-				markFreshPurchase(house.house_id)
-				if autoPasteRunning and autoPasteSource == "filequeue" then
-					pendingAutoPasteRenameIds[tostring(house.house_id)] = house.house_id
-				else
-					renameNextNumber += 1
-					local newName = "Kalirem " .. tostring(renameNextNumber)
-					enqueueHouseRename(house.house_id, newName)
-					Rayfield:Notify({ Title = "Rename queued", Content = newName, Duration = 2 })
-				end
+			if ok then
+				Rayfield:Notify({ Title = "Rename", Content = newName, Duration = 2 })
+			else
+				warn("House was purchased but rename failed for:", house.house_id)
 			end
-
-			if not (autoPasteRunning and autoPasteSource == "filequeue") then runRenameQueue() end
-			return #newHouses
 		end
-
-	finalizeAutoPasteHouseRename = function(houseId)
-			local key = tostring(houseId)
-			if not pendingAutoPasteRenameIds[key] then return false end
-			pendingAutoPasteRenameIds[key] = nil
-			getNextKaliremNumber()
-			renameNextNumber += 1
-			local newName = "Kalirem " .. tostring(renameNextNumber)
-			enqueueHouseRename(houseId, newName)
-			runRenameQueue()
-			Rayfield:Notify({Title = "Rename queued", Content = newName .. " (after paste)", Duration = 2})
-			return true
-		end
+		return #newHouses
+	end
 
 	local function buyOneHouse(kind)
 		local before = captureOwnedHouseIds()
@@ -3252,171 +2824,120 @@ local function loadMain()
 		return allSucceeded
 	end
 
-	autoBuyQueuedHouses = function()
-		if not autoBuyQueuedEnabled or #fileQueue == 0 or autoBuyQueuedRunning then
-			return
+	local lastRenameAt = 0
+	buyHouseForQueue = function(houseData)
+		local houseType = getFileHouseType(houseData)
+		if houseType == "Tiny Home" then houseType = "micro_2023" end
+
+		local kind, price
+		for dbKind, data in pairs(HouseDB) do
+			if type(data) == "table" and data.is_for_sale == true then
+				for _, c in ipairs({ data.kind or false, dbKind, data.building_type or false, data.type or false, data.name or false }) do
+					if c and isExactSameHouseType(houseType, c) then
+						kind, price = data.kind or dbKind, tonumber(data.cost) or 0
+						break
+					end
+				end
+			end
+			if kind then break end
+		end
+		if not kind then return nil, "No house for sale matches " .. tostring(houseType) end
+
+		local houseId
+
+		-- reuse a bought house that was never pasted, so a retry doesn't buy twice
+		for _, house in pairs(ClientData.get("house_manager") or {}) do
+			if freshPurchases[tostring(house.house_id)]
+				and (house.kind == kind or isExactSameHouseType(houseType, house.building_type or house.kind)) then
+				houseId = house.house_id
+				break
+			end
 		end
 
-		autoBuyQueuedRunning = true
+		if not houseId then
+			local data = cd.get_data()[plr.Name]
+			local money = data and tonumber(data.money)
+			local need = price + getQueueHouseCost(houseData)
+			if not money or money < need then
+				return nil, "Not enough money. Need $" .. need
+			end
+			if stopFlag then return nil, "Stopped" end
 
-		task.spawn(function()
+			local before = captureOwnedHouseIds()
 			local ok, err = pcall(function()
-				local required = {}
-
-				for _, entry in ipairs(fileQueue) do
-					local houseType = getFileHouseType(entry.houseData)
-
-					if houseType == "Tiny Home" then
-						houseType = "micro_2023"
-					end
-
-					local buyKind = nil
-
-					for dbKind, data in pairs(HouseDB) do
-						if type(data) ~= "table" then
-							continue
-						end
-
-						if data.is_for_sale ~= true then
-							continue
-						end
-
-						local candidates = {
-							data.kind,
-							dbKind,
-							data.building_type,
-							data.type,
-							data.name,
-						}
-
-						for _, candidate in ipairs(candidates) do
-							if candidate and (
-									string.lower(tostring(candidate))
-									== string.lower(tostring(houseType))
-									or isExactSameHouseType(houseType, candidate)
-								) then
-								buyKind = data.kind or dbKind
-								break
-							end
-						end
-
-						if buyKind then
-							break
-						end
-					end
-
-					if buyKind then
-						required[buyKind] = (required[buyKind] or 0) + 1
-					else
-						Rayfield:Notify({
-							Title = "Auto Buy",
-							Content = "Could not find purchasable house for: "
-								.. tostring(houseType),
-							Duration = 4,
-						})
-					end
-				end
-
-				local totalRequired = 0
-
-				for _, amount in pairs(required) do
-					totalRequired += amount
-				end
-
-				if totalRequired == 0 then
-					return
-				end
-
-				local boughtTotal = 0
-
-				for kind, needed in pairs(required) do
-					if not autoBuyQueuedEnabled then
-						return
-					end
-
-					for i = 1, needed do
-						if not autoBuyQueuedEnabled then
-							return
-						end
-
-						local before = {}
-
-						for _, house in pairs(ClientData.get("house_manager") or {}) do
-							before[house.house_id] = true
-						end
-
-						local success, buyError = pcall(function()
-							Router.get("HousingAPI/BuyHouseWithAddons")
-								:InvokeServer(
-									kind,
-									{},
-									Color3.fromRGB(255, 182, 193)
-								)
-						end)
-
-						if success then
-							local renamed = autoRenameNewHouse(before, 8)
-							if renamed > 0 then
-								boughtTotal += 1
-								Rayfield:Notify({
-									Title = "Auto Buy",
-									Content = "Bought queued " ..
-										tostring(kind) ..
-										" (" .. i .. "/" .. needed .. ")\nTotal: " .. boughtTotal .. "/" .. totalRequired,
-									Duration = 2,
-								})
-							else
-								Rayfield:Notify({
-									Title = "Auto Buy",
-									Content = "Purchase was not confirmed for " ..
-										tostring(kind),
-									Duration = 4
-								})
-								break
-							end
-						else
-							Rayfield:Notify({
-								Title = "Auto Buy",
-								Content =
-									"Failed to buy "
-									.. tostring(kind)
-									.. " ❌"
-									.. "\n"
-									.. tostring(buyError or ""),
-								Duration = 4,
-							})
-
-							break
-						end
-
-						task.wait(0.5)
-					end
-				end
-
-				Rayfield:Notify({
-					Title = "Auto Buy",
-					Content =
-						"Finished buying queued houses 🏠"
-						.. "\nBought: "
-						.. boughtTotal
-						.. "/"
-						.. totalRequired,
-					Duration = 5,
-				})
+				Router.get("HousingAPI/BuyHouseWithAddons"):InvokeServer(kind, {}, Color3.fromRGB(255, 182, 193))
 			end)
+			if not ok then return nil, "Buy failed: " .. tostring(err) end
 
-			autoBuyQueuedRunning = false
+			local started = tick()
+			repeat
+				task.wait(0.4)
+				for _, house in pairs(ClientData.get("house_manager") or {}) do
+					if not before[house.house_id] then
+						houseId = house.house_id
+						break
+					end
+				end
+			until houseId or tick() - started > 12
+			if not houseId then return nil, "Purchase was not confirmed" end
+			markFreshPurchase(houseId)
+		end
 
-			autoBuyQueuedEnabled = false
-			if autoBuyQueuedToggle then
-				pcall(function() autoBuyQueuedToggle:Set(false) end)
+		-- rename safeguard: space renames out, make sure the name stays, retry if filtered
+		local function waitFor(seconds)
+			local untilTime = tick() + seconds
+			while tick() < untilTime do
+				if stopFlag then return false end
+				task.wait(0.25)
 			end
-			autoSaveAutoPasteConfig()
+			return true
+		end
 
-			if not ok then
-				warn("Queued house auto-buy failed: " .. tostring(err))
+		-- true only if the name holds for 6 seconds (the filter can mask it late)
+		local function nameHolds(expected)
+			local started, goodSince = tick(), nil
+			while tick() - started < 15 do
+				if stopFlag then return false end
+				local h = getOwnedHouseById(houseId)
+				local current = h and tostring(h.name or "") or ""
+				if current:find("#", 1, true) then return false end
+				if current == expected then
+					goodSince = goodSince or tick()
+					if tick() - goodSince >= 6 then return true end
+				else
+					goodSince = nil
+				end
+				task.wait(0.25)
 			end
-		end)
+			return false
+		end
+
+		local house = getOwnedHouseById(houseId)
+		local name = house and tostring(house.name or "") or ""
+		if name:match("^Kalirem %d+$") and nameHolds(name) then return houseId, name end
+
+		for attempt = 1, 3 do
+			setAPStatus("Waiting to rename")
+			if not waitFor(math.max(0, lastRenameAt + 12 * attempt - tick())) then return nil, "Stopped" end
+
+			local highest = 0
+			for _, h in pairs(ClientData.get("house_manager") or {}) do
+				if h.house_id ~= houseId then
+					highest = math.max(highest, tonumber(tostring(h.name or ""):match("^Kalirem (%d+)$")) or 0)
+				end
+			end
+			name = "Kalirem " .. (highest + 1)
+
+			setAPStatus("Renaming to " .. name)
+			lastRenameAt = tick()
+			local ok = pcall(function()
+				Router.get("HousingAPI/RenameHouse"):FireServer(houseId, name)
+			end)
+			if ok and nameHolds(name) then return houseId, name end
+			if stopFlag then return nil, "Stopped" end
+			warn("[Cubix] Rename attempt " .. attempt .. " did not hold")
+		end
+		return nil, "Rename failed 3 times (it may be filtered). The house is kept for next time."
 	end
 
 	ownedDropdown = BuyerTab:CreateDropdown({
@@ -4341,6 +3862,167 @@ local function loadMain()
 		end,
 	})
 
+	Tab:CreateSection("Ghost Preview")
+	do
+		local model, token = nil, 0
+
+		local tint = Color3.fromRGB(96, 206, 255)
+		local function modelName(id)
+			local db = furnituresdb[id]
+			local base = db and db.interactable_kind and furnituresdb[db.interactable_kind]
+			if base then db = furnituresdb[base.kind or db.interactable_kind] or base end
+			return db and db.model_name
+		end
+
+		-- no collision, touch or sitting, and keep it that way if the game changes it
+		local function ghost(d)
+			if d:IsA("BasePart") then
+				local function off()
+					if d.CanCollide then d.CanCollide = false end
+				end
+				d.Anchored, d.CanCollide, d.CanTouch, d.CanQuery = true, false, false, false
+				d:GetPropertyChangedSignal("CanCollide"):Connect(off)
+				if d:IsA("Seat") or d:IsA("VehicleSeat") then d.Disabled = true end
+			end
+		end
+
+		local function clearPreview()
+			token += 1
+			restoreIdentity()
+			if model then model:Destroy() end
+			model = nil
+		end
+
+		local function buildPreview()
+			local data = savedhouse
+			if autoPasteSource == "filequeue" and fileQueue[1] then data = fileQueue[1].houseData end
+			if not data or not data.furniture then return false, "Scan or load a house first" end
+
+			local Placer = Fsys("FurniturePlacer")
+			local interior = cd.get("house_interior")
+			local house = interior and Placer.get_house()
+			restoreIdentity()
+			local interiors = workspace:FindFirstChild("HouseInteriors")
+			local folder = interiors and interiors:FindFirstChild("furniture")
+			if not house or not folder or not interior.house_pos then return false, "Go inside a house first" end
+			local origin = CFrame.new(interior.house_pos)
+
+			clearPreview()
+			local mine = token
+			local DL = Fsys("DownloadClient")
+			restoreIdentity()
+			local holder = Instance.new("Model")
+			holder.Name = "CubixPreview"
+			holder.DescendantAdded:Connect(ghost) -- catches parts added later too
+			local glow = Instance.new("Highlight")
+			glow.FillColor, glow.OutlineColor = tint, tint
+			glow.FillTransparency, glow.OutlineTransparency = 0.7, 0.2
+			glow.DepthMode = Enum.HighlightDepthMode.Occluded
+			glow.Parent = holder
+			holder.Parent = workspace
+			model = holder
+
+			-- download all models at the same time
+			local templates, pending = {}, 0
+			for _, item in pairs(data.furniture) do
+				local name = modelName(item.id)
+				if name and templates[name] == nil then
+					templates[name] = false
+					pending += 1
+					task.spawn(function()
+						restoreIdentity()
+						local ok, template = pcall(function() return DL.promise_download_copy("Furniture", name):expect() end)
+						if ok and typeof(template) == "Instance" then templates[name] = template end
+						pending -= 1
+					end)
+				end
+			end
+			local started = tick()
+			while pending > 0 and tick() - started < 20 do
+				updateitem("Preview: loading " .. pending .. " model(s)")
+				task.wait()
+			end
+			if token ~= mine then return true, "Preview removed" end
+			restoreIdentity()
+
+			local shown, missing = 0, 0
+			for _, item in pairs(data.furniture) do
+				if token ~= mine then return true, "Preview removed" end
+				local cf = item.cframe
+				if type(cf) == "table" then cf = CFrame.new(table.unpack(cf)) end
+				if typeof(cf) == "CFrame" then
+					local name = modelName(item.id)
+					local piece = name and templates[name] and templates[name]:Clone()
+					if piece then
+						local base = piece:FindFirstChild("PlacementBlock")
+						if base then piece.PrimaryPart = base end
+						if item.scale and item.scale ~= 1 then pcall(function() piece:ScaleTo(item.scale) end) end
+						for _, d in ipairs(piece:GetDescendants()) do
+							if d:IsA("BasePart") then
+								d.Anchored, d.CanCollide, d.CanTouch, d.CanQuery, d.CastShadow = true, false, false, false, false
+								d.Transparency = d == base and 1 or math.max(d.Transparency, 0.35)
+							elseif d:IsA("LuaSourceContainer") or d:IsA("Sound") or d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
+								d:Destroy()
+							end
+						end
+						-- place it the way the game does, then group it for the glow
+						piece.Name = "CubixPreviewPiece"
+						piece.Parent = folder
+						restoreIdentity()
+						local placed = pcall(Placer.place, { house = house, furniture = piece, cframe = cf, is_offset = true })
+						restoreIdentity()
+						if not placed then piece:PivotTo(origin * cf) end
+						for _, d in ipairs(piece:GetDescendants()) do
+							if d:IsA("BasePart") then d.Anchored, d.CanCollide = true, false end
+						end
+						shown += 1
+					else
+						-- no model available: show a box where it goes
+						piece = Instance.new("Part")
+						piece.Anchored, piece.CanCollide, piece.CanQuery = true, false, false
+						piece.Size = Vector3.new(2, 2, 2) * (item.scale or 1)
+						piece.CanTouch = false
+						piece.Material = Enum.Material.ForceField
+						piece.CFrame = origin * cf
+						piece.Color = tint
+						missing += 1
+					end
+					piece.Parent = holder
+					ghost(piece)
+					for _, d in ipairs(piece:GetDescendants()) do ghost(d) end
+
+					if (shown + missing) % 20 == 0 then -- 20 pieces per frame, like Pawify
+						task.wait()
+						restoreIdentity()
+						if token ~= mine then return true, "Preview removed" end
+					end
+				end
+			end
+			updateitem("-")
+			return true, shown .. " pieces shown" .. (missing > 0 and (", " .. missing .. " as boxes") or "")
+		end
+
+		local building = false
+		Tab:CreateButton({
+			Name = "Ghost Preview On / Off",
+			Callback = function()
+				if model then
+					clearPreview()
+					Rayfield:Notify({ Title = "Preview", Content = "Preview removed", Duration = 3 })
+					return
+				end
+				if building then return end
+				building = true
+				task.spawn(function()
+					local ok, good, message = pcall(buildPreview)
+					building = false
+					restoreIdentity()
+					Rayfield:Notify({ Title = "Preview", Content = tostring(ok and message or good), Duration = 5 })
+				end)
+			end,
+		})
+	end
+
 	Tab:CreateSection("Paste Functions")
 
 	pastehousefast = function(houseData, safetyCheck)
@@ -4752,6 +4434,109 @@ local function loadMain()
 		return true
 	end
 
+	verifyAndFix = function(houseData, pasteSucceeded, safetyCheck)
+		local function stopped() return stopFlag or (safetyCheck and not safetyCheck()) end
+
+		-- the pieces a paste is able to place
+		local wanted = {}
+		for _, v in pairs(houseData.furniture or {}) do
+			local db = furnituresdb[v.id]
+			local cf = v.cframe
+			if type(cf) == "table" then cf = CFrame.new(table.unpack(cf)) end
+			if v.id ~= "lures_2023_cozy_home_lure" and db and db.cost and not db.off_sale and typeof(cf) == "CFrame" then
+				local colors = {}
+				for i, col in pairs(v.colors or {}) do
+					if typeof(col) == "Color3" then
+						colors[tonumber(i) or i] = col
+					elseif type(col) == "table" then
+						colors[tonumber(i) or i] = Color3.new(col[1] or col.R or col.r or 1,
+							col[2] or col.G or col.g or 1, col[3] or col.B or col.b or 1)
+					end
+				end
+				table.insert(wanted, { kind = v.id, properties = { colors = colors, cframe = cf, scale = v.scale,
+					outfit = v.outfit, outfit_name = v.outfit_name } })
+			end
+		end
+
+		-- wait until no more furniture is arriving, so nothing is bought twice
+		local function settle()
+			local last, since, started = -1, tick(), tick()
+			while tick() - started < 20 do
+				if stopped() then return nil end
+				local interior = cd.get("house_interior")
+				if not interior then return nil end
+				local n = countfurnitures(interior.furniture)
+				if n ~= last then last, since = n, tick() end
+				if tick() - since >= 3 then return interior end
+				task.wait(0.5)
+			end
+			return nil
+		end
+
+		local function findMissing(interior)
+			local have, used, unmatched = {}, {}, {}
+			for _, item in pairs(interior.furniture or {}) do
+				have[item.id] = (have[item.id] or 0) + 1
+			end
+			local need = {}
+			for _, w in ipairs(wanted) do
+				need[w.kind] = (need[w.kind] or 0) + 1
+				local found = false
+				for id, item in pairs(interior.furniture or {}) do
+					if not used[id] and item.id == w.kind and typeof(item.cframe) == "CFrame"
+						and (item.cframe.Position - w.properties.cframe.Position).Magnitude < 0.1
+						and item.cframe.LookVector:Dot(w.properties.cframe.LookVector) > 0.99 then
+						used[id], found = true, true
+						break
+					end
+				end
+				if not found then table.insert(unmatched, w) end
+			end
+			-- never buy more of a piece than the house is short by
+			local missing = {}
+			for _, w in ipairs(unmatched) do
+				if need[w.kind] > (have[w.kind] or 0) then
+					table.insert(missing, w)
+					need[w.kind] -= 1
+				end
+			end
+			return missing
+		end
+
+		local interior = settle()
+		if not interior then return false, "could not read the house" end
+		local missing = findMissing(interior)
+
+		if #missing > 0 then
+			local affordable, cost = canAffordFurnitureRequests(missing)
+			if not affordable then return false, #missing .. " missing, need $" .. cost end
+			updatestatus("Fixing Missing Items")
+			placeFurnitures(missing, true, safetyCheck)
+			interior = settle()
+			if not interior then return false, "could not re-read the house" end
+			local left = findMissing(interior)
+			if #left > 0 then return false, #left .. " piece(s) still missing" end
+		end
+
+		if stopped() then return false, "stopped" end
+
+		-- a failed paste never reached outfits, textures or ambiance
+		applyRequestedOutfits(pasteSucceeded and missing or wanted, safetyCheck)
+		if not pasteSucceeded then
+			if Pastetextures.CurrentValue then
+				for room, t in pairs(houseData.textures or {}) do
+					if t.floors then buytexturewithretry(room, "floors", t.floors, nil, safetyCheck) end
+					if t.walls then buytexturewithretry(room, "walls", t.walls, nil, safetyCheck) end
+				end
+			end
+			if houseData.ambiance and not stopped() then
+				pcall(function() router.get("AmbianceAPI/UpdateAmbiance"):FireServer(houseData.ambiance) end)
+			end
+		end
+		updatestatus("Idle")
+		return not stopped()
+	end
+
 	local function colorValueToTuple(value)
 		if typeof(value) == "Color3" then return value.R, value.G, value.B end
 		if type(value) == "table" then
@@ -4982,15 +4767,7 @@ local function loadMain()
 		manualPasteRunning = true
 		task.spawn(function()
 			local ok, result = pcall(function()
-				local current = cd.get("house_interior")
-				local targetId = current and current.house_id
-				if not targetId then error("Could not identify the current house") end
-				updatestatus("Waiting for House")
-				Rayfield:Notify({ Title = "Loading", Content = "Waiting for house to be ready...", Duration = 3, Image = "loader" })
-				local ready, readyResult = waitForHouseReady(targetId, 25)
-				if not ready then error(readyResult or "House did not become ready") end
-				if stopFlag then return false end
-				Rayfield:Notify({ Title = "Loading", Content = "House ready — clearing furniture", Duration = 3, Image = "loader" })
+				Rayfield:Notify({ Title = "Loading", Content = "Clearing house", Duration = 3, Image = "loader" })
 				updatestatus("Clearing House")
 				local cleared, clearErr = clearCurrentHouseFurniture(15)
 				if not cleared then
@@ -5395,34 +5172,38 @@ local function loadMain()
 			Callback = function() end,
 		})
 
+		local function LoadHouseFromPastebin(pasteValue)
+			local houseData, pasteIdOrErr = loadHouseDataFromPastebin(pasteValue)
+			if not houseData then
+				return Rayfield:Notify({ Title = "Error", Content = tostring(pasteIdOrErr), Duration = 4 })
+			end
+			savedhouse = houseData
+			local furniturecost = 0
+			for _, v in pairs(savedhouse.furniture or {}) do
+				if furnituresdb[v.id] then
+					furniturecost += furnituresdb[v.id]
+						.cost or 0
+				end
+			end
+			local texturecost = 0
+			for _, v in pairs(savedhouse.textures or {}) do
+				if texturesdb.walls[v.walls] then texturecost += texturesdb.walls[v.walls].cost or 0 end
+				if texturesdb.floors[v.floors] then texturecost += texturesdb.floors[v.floors].cost or 0 end
+			end
+			local t_count = counttextures(savedhouse.textures)
+			local amb = savedhouse.ambiance and "Yes" or "No"
+			local typ = savedhouse.building_type or "-"
+			task.spawn(setscaninfo, countfurnitures(savedhouse.furniture), furniturecost, t_count, texturecost, amb, typ)
+			Rayfield:Notify({ Title = "Success", Content = "House loaded from Pastebin", Duration = 3, Image =
+			"circle-check" })
+		end
+
 		PastebinTab:CreateInput({
 			Name = "Pastebin Link / ID",
 			PlaceholderText = "https://pastebin.com/xxxxxx or xxxxxx",
 			RemoveTextAfterFocusLost = true,
 			WaitTime = 2,
-			Callback = function(pasteValue)
-				local houseData, pasteIdOrErr = loadHouseDataFromPastebin(pasteValue)
-				if not houseData then
-					return Rayfield:Notify({ Title = "Error", Content = tostring(pasteIdOrErr), Duration = 4 })
-				end
-				savedhouse = houseData
-				local furniturecost = 0
-				for _, v in pairs(savedhouse.furniture or {}) do
-					if furnituresdb[v.id] then
-						furniturecost += furnituresdb[v.id].cost or 0
-					end
-				end
-				local texturecost = 0
-				for _, v in pairs(savedhouse.textures or {}) do
-					if texturesdb.walls[v.walls] then texturecost += texturesdb.walls[v.walls].cost or 0 end
-					if texturesdb.floors[v.floors] then texturecost += texturesdb.floors[v.floors].cost or 0 end
-				end
-				local t_count = counttextures(savedhouse.textures)
-				local amb = savedhouse.ambiance and "Yes" or "No"
-				local typ = savedhouse.building_type or "-"
-				task.spawn(setscaninfo, countfurnitures(savedhouse.furniture), furniturecost, t_count, texturecost, amb, typ)
-				Rayfield:Notify({ Title = "Success", Content = "House loaded from Pastebin", Duration = 3, Image = "circle-check" })
-			end,
+			Callback = function(value) LoadHouseFromPastebin(value) end,
 		})
 
 		PastebinTab:CreateButton({
@@ -6224,166 +6005,6 @@ local function loadMain()
 		end
 	end
 	initializeFileManagementTabs()
-
-	local function initializeScannerAndPreview()
-		local ScannerTab = Window:CreateTab("Scanner", "search")
-		local PreviewTab = Window:CreateTab("Ghost Preview", "eye")
-		local scanRows = {}
-		local scanDropdown
-		local scanStatus
-		local previewModel
-		local previewBusy = false
-
-		local function clearGhostPreview()
-			if previewModel then pcall(function() previewModel:Destroy() end) end
-			previewModel = nil
-			local old = workspace:FindFirstChild("CubixGhostPreview")
-			if old then old:Destroy() end
-		end
-
-		ScannerTab:CreateSection("Server House Scan")
-		scanStatus = ScannerTab:CreateLabel("Status: Not scanned", "search")
-		scanDropdown = ScannerTab:CreateDropdown({
-			Name = "Scanned Houses", Options = {}, CurrentOption = {},
-			Callback = function(option)
-				local selected = type(option) == "table" and option[1] or option
-				for _, row in ipairs(scanRows) do
-					if row.label == selected then
-						setscaninfo(row.furnitureCount or 0, row.furnitureValue or 0, 0, 0, "Unknown", row.kind or "-")
-						break
-					end
-				end
-			end,
-		})
-
-		local function scanAllServerHouses()
-			task.spawn(function()
-				table.clear(scanRows)
-					pcall(function() scanStatus:Set("Status: Reading houses in this server...") end)
-					local exteriors = {}
-					local ok, data = pcall(function() return ClientData.get("house_exteriors") end)
-					if ok and type(data) == "table" then
-						for _, exterior in pairs(data) do
-							if type(exterior) == "table" and exterior.house_id and exterior.player then
-								table.insert(exteriors, exterior)
-							end
-						end
-					end
-					table.sort(exteriors, function(a, b)
-						return tostring(a.player_name or ""):lower() < tostring(b.player_name or ""):lower()
-					end)
-					local ownManager = {}
-					pcall(function() ownManager = ClientData.get("house_manager") or {} end)
-					local ownById = {}
-					for _, h in pairs(ownManager) do if type(h) == "table" then ownById[tostring(h.house_id)] = h end end
-					local api = ReplicatedStorage:WaitForChild("API")
-					local subscribe = api:FindFirstChild("HousingAPI/SubscribeToHouse")
-					local getFurniture = api:FindFirstChild("HousingAPI/GetFurnitureWithinHouse")
-					if subscribe then
-						pcall(function() subscribe:FireServer(plr) end)
-						task.wait(0.8)
-					end
-					for index, exterior in ipairs(exteriors) do
-						local owner = exterior.player
-						local ownerName = tostring(exterior.player_name or (typeof(owner) == "Instance" and owner.Name) or "Unknown")
-						local houseId = exterior.house_id
-						local count, value, readState = nil, nil, "Not readable (not your house)"
-						if owner == plr and getFurniture then
-							local success, reply = pcall(function() return getFurniture:InvokeServer(houseId) end)
-							if success and type(reply) == "table" then
-								count, value = 0, 0
-								for _, wrapped in pairs(reply) do
-									local item = type(wrapped) == "table" and (wrapped.data or wrapped) or nil
-									if type(item) == "table" and item.id then
-										count += 1
-										local db = furnituresdb[item.id]
-										if type(db) == "table" then value += tonumber(db.cost) or 0 end
-									end
-								end
-								readState = "Read"
-							else
-								readState = "Read failed"
-							end
-						end
-						local kind = tostring(exterior.building_type or exterior.kind or "Unknown")
-						local label = string.format("%s | %s | #%s | %s", ownerName, kind, tostring(houseId), count and (tostring(count) .. " pieces / $" .. tostring(value)) or readState)
-						table.insert(scanRows, { label = label, owner = owner, houseId = houseId, kind = kind, furnitureCount = count, furnitureValue = value })
-						if index % 5 == 0 then task.wait(0.15) end
-					end
-					local options = {}
-					for _, row in ipairs(scanRows) do table.insert(options, row.label) end
-					pcall(function() scanDropdown:Refresh(options, true) end)
-					pcall(function() scanStatus:Set("Status: Complete — " .. #scanRows .. " house(s) found in this server. Other players' private furniture is not exposed unless the game streams an accessible interior.") end)
-					Rayfield:Notify({ Title = "Scan All Houses", Content = "Found " .. #scanRows .. " house(s) in this server.", Duration = 5 })
-			end)
-		end
-
-		ScannerTab:CreateButton({ Name = "Scan All Houses in Server", Callback = scanAllServerHouses })
-		ScannerTab:CreateButton({ Name = "Refresh Scan List", Callback = function()
-			local options = {}
-			for _, row in ipairs(scanRows) do table.insert(options, row.label) end
-			pcall(function() scanDropdown:Refresh(options, true) end)
-		end })
-		ScannerTab:CreateParagraph({ Title = "Scan scope", Content = "Lists every house exterior currently published in your server. Furniture count and estimated value are read only for your own houses; other players' private layouts are not fetched or bypassed." })
-
-		PreviewTab:CreateSection("Unlimited Ghost Preview")
-		PreviewTab:CreateParagraph({ Title = "Loaded layout", Content = "Load a house layout first using your existing file or Pastebin controls, then build its preview here. The preview processes every furniture entry; it does not truncate the layout to a fixed piece count." })
-		PreviewTab:CreateButton({ Name = "Build Full Ghost Preview", Callback = function()
-			if previewBusy then return Rayfield:Notify({ Title = "Preview", Content = "A preview is already being built.", Duration = 3 }) end
-			if type(savedhouse) ~= "table" or type(savedhouse.furniture) ~= "table" then
-				return Rayfield:Notify({ Title = "Preview", Content = "Load a house layout first.", Duration = 4 })
-			end
-			local interior = workspace:FindFirstChild("HouseInteriors")
-			local blueprint = interior and interior:FindFirstChild("blueprint")
-			local houseModel = blueprint and blueprint:GetChildren()[1]
-			local special = houseModel and houseModel:FindFirstChild("SpecialParts")
-			local originPart = special and special:FindFirstChild("FurnitureOrigin")
-			if not originPart then return Rayfield:Notify({ Title = "Preview", Content = "Enter a house first so its furniture origin is available.", Duration = 4 }) end
-			clearGhostPreview()
-			previewBusy = true
-			task.spawn(function()
-				local holder = Instance.new("Model")
-				holder.Name = "CubixGhostPreview"
-				holder.Parent = workspace
-				previewModel = holder
-				local highlight = Instance.new("Highlight")
-				highlight.FillColor = Color3.fromRGB(115, 190, 255)
-				highlight.OutlineColor = Color3.fromRGB(190, 225, 255)
-				highlight.FillTransparency = 0.78
-				highlight.OutlineTransparency = 0.15
-				highlight.Parent = holder
-				local origin = originPart.CFrame
-				local total, made, skipped = 0, 0, 0
-				for _, item in pairs(savedhouse.furniture) do
-					total += 1
-					if type(item) == "table" and typeof(item.cframe) == "CFrame" then
-						local ghost = Instance.new("Part")
-						ghost.Name = "FurnitureGhost_" .. tostring(item.id or total)
-						ghost.Anchored = true
-						ghost.CanCollide, ghost.CanTouch, ghost.CanQuery = false, false, false
-						ghost.Material = Enum.Material.ForceField
-						ghost.Color = Color3.fromRGB(115, 190, 255)
-						ghost.Transparency = 0.48
-						local scale = tonumber(item.scale) or 1
-						ghost.Size = Vector3.new(2, 2, 2) * math.clamp(scale, 0.1, 10)
-						ghost.CFrame = origin * item.cframe
-						ghost.Parent = holder
-						made += 1
-					else
-						skipped += 1
-					end
-					if made % 25 == 0 then task.wait() end
-				end
-				previewBusy = false
-				Rayfield:Notify({ Title = "Ghost Preview", Content = string.format("Previewed %d/%d entries%s. Blue boxes are placement markers, not exact furniture models.", made, total, skipped > 0 and ("; skipped " .. skipped) or ""), Duration = 6 })
-			end)
-		end })
-		PreviewTab:CreateButton({ Name = "Clear Ghost Preview", Callback = function()
-			clearGhostPreview()
-			Rayfield:Notify({ Title = "Ghost Preview", Content = "Preview cleared.", Duration = 2 })
-		end })
-	end
-	initializeScannerAndPreview()
 
 	local function initializeTeleportAndStartup()
 		local Teleport = Window:CreateTab("Teleport", "map-pin")
