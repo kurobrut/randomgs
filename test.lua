@@ -2381,7 +2381,13 @@ local function loadMain()
 		if not checkTargetName() then return false end
 
 		local readOk, existingInterior = pcall(function() return cd.get("house_interior") end)
-		local alreadyInside = readOk and existingInterior and tostring(existingInterior.house_id) == tostring(houseId)
+		local locationOk, currentInteriors = pcall(function() return Fsys("InteriorsM") end)
+		local currentLocation = locationOk and getCurrentLocation(currentInteriors) or nil
+		local alreadyInside = readOk and existingInterior
+			and tostring(existingInterior.house_id) == tostring(houseId)
+			and (not existingInterior.house_owner or existingInterior.house_owner == Players.LocalPlayer)
+			and currentLocation and currentLocation.destination_id == "housing"
+			and characterReady()
 		local loaded, loadErr = true, nil
 		if not alreadyInside then
 			loaded, loadErr = kaliremAP.loadHouseBeforeEntering(houseId, houseName, checkTargetName)
@@ -2417,8 +2423,11 @@ local function loadMain()
 				break
 			end
 
-			exitCurrentHouse()
-			task.wait(1)
+			local recovered, recoveryErr = exitCurrentHouse()
+			if not recovered then
+				lastEnterErr = recoveryErr
+				break
+			end
 			if enterAttempt < 3 then
 				local reloaded, reloadErr = kaliremAP.loadHouseBeforeEntering(houseId, houseName, checkTargetName)
 				if not reloaded then
@@ -2465,8 +2474,12 @@ local function loadMain()
 			return false
 		end
 
+		local saved = pasteCheckpoint
+		local resume = saved ~= nil and saved.state == "pasting" and tostring(saved.house_id) == tostring(houseId)
+			and saved.file == tostring(fileLabel) and countFurniture(cd.get("house_interior")) > 0
+
 		local safe, safeReason = preflightHousePaste(houseId, houseData)
-		if not safe then
+		if not safe and not resume then
 			setAPStatus("Preflight blocked")
 			Rayfield:Notify({ Title = "Pre-Paste Safety Check", Content = safeReason .. "\nHouse unchanged; queue kept.", Duration = 8 })
 			exitCurrentHouse()
@@ -2474,7 +2487,7 @@ local function loadMain()
 		end
 
 		local checkpoint = pasteCheckpoint
-		if checkpoint and checkpoint.state ~= "idle" and tostring(checkpoint.house_id) == tostring(houseId) then
+		if not resume and checkpoint and checkpoint.state ~= "idle" and tostring(checkpoint.house_id) == tostring(houseId) then
 			local okCount, current = pcall(function() return cd.get("house_interior") end)
 			if not okCount or not current then return false end
 			local currentCount = countFurniture(current)
@@ -2489,6 +2502,7 @@ local function loadMain()
 				return false
 			end
 		end
+		if not resume then
 		persistCheckpoint({
 			state = "clearing",
 			house_id = tostring(houseId),
@@ -2513,9 +2527,11 @@ local function loadMain()
 			exitCurrentHouse()
 			return false
 		end
+		end
 
 		persistCheckpoint({
 			state = "pasting",
+			file = tostring(fileLabel),
 			house_id = tostring(houseId),
 			house_name = houseName,
 			started_at = os
@@ -2530,6 +2546,7 @@ local function loadMain()
 			end
 		end)
 		local callOk, pasteOk = pcall(function()
+			if resume then return false end
 			if mode == "slow" then
 				return pastehouseslow(houseData, checkTargetName)
 			end
@@ -2541,6 +2558,16 @@ local function loadMain()
 			pasteOk = false
 		end
 		if not checkTargetName() then pasteOk = false end
+		if checkTargetName() then
+			setAPStatus("Checking paste")
+			local checkOk, good, why = pcall(verifyAndFix, houseData, pasteOk == true, checkTargetName)
+			pasteOk = checkOk and good == true
+			if not pasteOk then
+				warn("[Auto Paste] Check failed: " .. tostring(checkOk and why or good))
+				Rayfield:Notify({ Title = "Paste Check", Content = tostring(checkOk and why or good), Duration = 8 })
+			end
+		end
+
 		if pasteOk ~= true then
 			Rayfield:Notify({ Title = "Auto Paste", Content = "Paste failed for " .. houseName .. "; queue item kept", Duration = 5 })
 			exitCurrentHouse()
@@ -2651,7 +2678,7 @@ local function loadMain()
 			refreshOwnedHouses()
 			local candidateIds = kaliremAP.buildCandidateIds()
 
-			if #candidateIds == 0 then
+			if autoPasteSource == "loaded" and #candidateIds == 0 then
 				return Rayfield:Notify({
 					Title = "Auto Paste",
 					Content = kaliremAP.enabled
@@ -2705,56 +2732,30 @@ local function loadMain()
 						task.wait(1)
 					end
 				elseif autoPasteSource == "filequeue" then
-					local usedHouseIds = {}
-					local totalFiles = #fileQueue
-					local fileIndex = 1
-					local progressIndex = 0
+					local total, done = #fileQueue, 0
+					while #fileQueue > 0 and autoPasteRunning and not stopFlag do
+						local entry = fileQueue[1]
+						setAPProg((done + 1) .. "/" .. total .. " - " .. entry.filename)
+						setAPStatus("Buying house")
 
-					while fileIndex <= #fileQueue and autoPasteRunning and not stopFlag do
-						local fileEntry = fileQueue[fileIndex]
-						local currentProgress = math.min(progressIndex + 1, totalFiles)
-						local fileType = getFileHouseType(fileEntry.houseData)
-						local matchedId = findMatchingHouse(fileType, candidateIds, usedHouseIds)
-
-						if not matchedId then
-							Rayfield:Notify({
-								Title = "Auto Paste",
-								Content = "No matching house for " ..
-									fileEntry.filename .. " [" .. fileType .. "], skipping",
-								Duration = 5,
-							})
-							progressIndex += 1
-							fileIndex += 1
-							continue
+						local ok, houseId, info = pcall(buyHouseForQueue, entry.houseData)
+						local result = false
+						if ok and houseId then
+							result = pasteIntoHouse(houseId, info, entry.houseData, autoPasteMode,
+								getFileHouseType(entry.houseData), entry.filename)
 						end
 
-						local houseName = autoPasteSelections[matchedId] or tostring(matchedId)
-						setAPProg(currentProgress ..
-							"/" .. totalFiles .. " - " .. fileEntry.filename .. " -> " .. houseName)
-
-						local pasteResult = pasteIntoHouse(matchedId, houseName, fileEntry.houseData, autoPasteMode,
-							fileType, fileEntry.filename)
-						if pasteResult == true then
-							progressIndex += 1
-							usedHouseIds[matchedId] = true
-
-							local removedOk = removeCompletedQueueEntry(fileEntry, fileIndex)
-							if not removedOk then
-								warn("[Auto Paste] Paste succeeded but queue removal failed for " ..
-									tostring(fileEntry.filename))
-							end
-							Rayfield:Notify({
-								Title = "Auto Paste",
-								Content = fileEntry.filename .. " -> " .. houseName .. " done",
-								Duration = 3,
-							})
-						elseif pasteResult == "type_mismatch" then
-							usedHouseIds[matchedId] = true
-						else
-							progressIndex += 1
-							fileIndex += 1
+						if result ~= true then
+							local reason = (not ok and tostring(houseId)) or (not houseId and info) or "Paste did not finish"
+							Rayfield:Notify({ Title = "Auto Paste", Content = "Queue stopped: " .. tostring(reason), Duration = 8 })
+							stopFlag = true
+							autoListAfterPaste = false -- so an unfinished house isn't traded
+							break
 						end
 
+						done += 1
+						removeCompletedQueueEntry(entry, 1)
+						Rayfield:Notify({ Title = "Auto Paste", Content = entry.filename .. " -> " .. info .. " done", Duration = 3 })
 						task.wait(1)
 					end
 				end
@@ -2971,28 +2972,12 @@ local function loadMain()
 
 		local houseId
 
-		-- Reuse a matching house already in the player's inventory before buying.
-		-- Prefer a fresh purchase left over by an interrupted run, then any manually
-		-- owned spare house of the required type that has not already been completed.
-		local manager = ClientData.get("house_manager") or {}
-		local spareHouseId = nil
-		for _, house in pairs(manager) do
-			local hid = house and house.house_id
-			local existingType = house and (house.building_type or house.kind or house.type)
-			local matches = existingType and isExactSameHouseType(houseType, existingType)
-			if hid and matches and not wasPreviouslyCompleted(hid) then
-				if freshPurchases[tostring(hid)] then
-					houseId = hid
-					break
-				elseif not spareHouseId then
-					spareHouseId = hid
-				end
-			end
-		end
-		if not houseId then
-			houseId = spareHouseId
-			if houseId then
-				print("[Cubix] Using manually owned spare house:", tostring(houseId), "for", tostring(houseType))
+		-- reuse a bought house that was never pasted, so a retry doesn't buy twice
+		for _, house in pairs(ClientData.get("house_manager") or {}) do
+			if freshPurchases[tostring(house.house_id)]
+				and (house.kind == kind or isExactSameHouseType(houseType, house.building_type or house.kind)) then
+				houseId = house.house_id
+				break
 			end
 		end
 
