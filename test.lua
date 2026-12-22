@@ -2015,12 +2015,91 @@ local function loadMain()
 	local function setAPStatus(s) pcall(function() autoPasteStatus:Set("Status: " .. s) end) end
 	local function setAPProg(s) pcall(function() autoPasteProgress:Set("Progress: " .. s) end) end
 
+	local function getCurrentInterior()
+		local ok, interior = pcall(function() return cd.get("house_interior") end)
+		return ok and type(interior) == "table" and interior or nil
+	end
+
+	local function getCurrentLocation(interiors)
+		local ok, location = pcall(function()
+			return interiors.get_current_location()
+		end)
+		return ok and type(location) == "table" and location or nil
+	end
+
+	local function characterReady()
+		local character = Players.LocalPlayer.Character
+		if not character or not character.Parent then return false end
+		local humanoid = character:FindFirstChildOfClass("Humanoid")
+		local root = character:FindFirstChild("HumanoidRootPart")
+		return humanoid ~= nil and humanoid.Health > 0 and root ~= nil and root.Parent == character
+	end
+
+	-- Always finish a house operation in Neighborhood, including when Auto Paste
+	-- has been stopped. A stop request must never cancel the recovery transition.
+	-- Use the game's InteriorsM transition rather than moving the character's
+	-- CFrame, which can leave the client and server in different interior states.
+	local function recoverToNeighborhood(timeout)
+		timeout = timeout or 12
+		local ok, interiors = pcall(function() return Fsys("InteriorsM") end)
+		if not ok or type(interiors) ~= "table" then
+			return false, "InteriorsM unavailable for Neighborhood recovery"
+		end
+
+		local lastError = nil
+		for attempt = 1, 3 do
+			local enterOk, enterErr = pcall(function()
+				if type(interiors.enter_smooth) == "function" then
+					interiors.enter_smooth("Neighborhood", "MainDoor", {})
+				elseif type(interiors.enter) == "function" then
+					interiors.enter("Neighborhood", "MainDoor", {})
+				else
+					error("No supported InteriorsM enter function")
+				end
+			end)
+
+			if not enterOk then
+				lastError = tostring(enterErr)
+			else
+				local started = tick()
+				local sawNeighborhood = false
+				while tick() - started < timeout do
+					-- Do not check stopFlag/autoPasteRunning here. This is cleanup
+					-- and must complete even when the user presses Stop.
+					local location = getCurrentLocation(interiors)
+					if location and location.destination_id == "Neighborhood" then
+						sawNeighborhood = true
+						if characterReady() then
+							task.wait(0.75)
+							return true
+						end
+					end
+					task.wait(0.25)
+				end
+				lastError = sawNeighborhood
+					and "Neighborhood loaded, but the character did not become ready"
+					or "Neighborhood transition could not be verified"
+			end
+
+			if attempt < 3 then
+				task.wait(1)
+			end
+		end
+
+		return false, "Neighborhood recovery failed after 3 attempts: " .. tostring(lastError)
+	end
+
 	local function waitUntilInsideHouse(targetId, timeout)
 		timeout = timeout or 30
-		local start = tick()
-		while tick() - start < timeout do
-			local ok, interior = pcall(function() return cd.get("house_interior") end)
-			if ok and interior and tostring(interior.house_id) == tostring(targetId) then
+		local started = tick()
+		local okModules, interiors = pcall(function() return Fsys("InteriorsM") end)
+		while tick() - started < timeout do
+			local interior = getCurrentInterior()
+			local location = okModules and getCurrentLocation(interiors) or nil
+			if interior and tostring(interior.house_id) == tostring(targetId)
+				and (not interior.house_owner or interior.house_owner == Players.LocalPlayer)
+				and location and location.destination_id == "housing"
+				and characterReady() then
 				return true
 			end
 			task.wait(0.5)
@@ -2031,8 +2110,11 @@ local function loadMain()
 	local function teleportToHouse(houseId)
 		local ok, err = pcall(function()
 			local interiors = Fsys("InteriorsM")
-
-			interiors.enter("housing", "MainDoor", { house_owner = Players.LocalPlayer })
+			if type(interiors.enter_smooth) == "function" then
+				interiors.enter_smooth("housing", "MainDoor", { house_owner = Players.LocalPlayer })
+			else
+				interiors.enter("housing", "MainDoor", { house_owner = Players.LocalPlayer })
+			end
 		end)
 		return ok, err
 	end
@@ -2087,14 +2169,50 @@ local function loadMain()
 	end
 
 	local function exitCurrentHouse()
-		local ok, err = pcall(function()
-			local interior = ClientData.get("house_interior")
-			if interior then
-				Router.get("HousingAPI/UnsubscribeFromHouse")
-					:InvokeServer(interior.house_owner or Players.LocalPlayer, true)
-			end
+		-- Prefer the game's normal unsubscribe/door-exit flow. This returns the
+		-- character to the exterior of the active house instead of forcing the
+		-- Neighborhood MainDoor spawn point.
+		local interior = getCurrentInterior()
+		local owner = interior and (interior.house_owner or Players.LocalPlayer) or Players.LocalPlayer
+		local unsubscribeFinished = false
+		local unsubscribeOk = false
+		local unsubscribeErr = nil
+
+		task.spawn(function()
+			local ok, result = pcall(function()
+				return Router.get("HousingAPI/UnsubscribeFromHouse"):InvokeServer(owner, true)
+			end)
+			unsubscribeOk = ok and result ~= false
+			if not ok then unsubscribeErr = tostring(result) end
+			unsubscribeFinished = true
 		end)
-		return ok, err
+
+		-- Let the server's normal exit transition place us at the house exterior.
+		-- A location change away from "housing" is expected; do not call
+		-- InteriorsM.enter("Neighborhood", ...) on the successful path.
+		local started = tick()
+		while tick() - started < 15 do
+			local okInteriors, interiors = pcall(function() return Fsys("InteriorsM") end)
+			local location = okInteriors and getCurrentLocation(interiors) or nil
+			if location and location.destination_id ~= "housing" and characterReady() then
+				task.wait(0.5)
+				return true
+			end
+			if unsubscribeFinished and not unsubscribeOk then
+				break
+			end
+			task.wait(0.25)
+		end
+
+		-- Only use the old Neighborhood recovery as a last-resort safeguard if
+		-- the normal house exit did not complete.
+		local recovered, recoveryErr = recoverToNeighborhood(12)
+		if not recovered then
+			local detail = unsubscribeErr or recoveryErr or "Could not leave house"
+			warn("[Auto Paste] House exit recovery failed: " .. tostring(detail))
+			return false, detail
+		end
+		return true
 	end
 
 	local function deselectAutoPasteTarget(houseId)
@@ -2347,12 +2465,8 @@ local function loadMain()
 			return false
 		end
 
-		local saved = pasteCheckpoint
-		local resume = saved ~= nil and saved.state == "pasting" and tostring(saved.house_id) == tostring(houseId)
-			and saved.file == tostring(fileLabel) and countFurniture(cd.get("house_interior")) > 0
-
 		local safe, safeReason = preflightHousePaste(houseId, houseData)
-		if not safe and not resume then
+		if not safe then
 			setAPStatus("Preflight blocked")
 			Rayfield:Notify({ Title = "Pre-Paste Safety Check", Content = safeReason .. "\nHouse unchanged; queue kept.", Duration = 8 })
 			exitCurrentHouse()
@@ -2360,7 +2474,7 @@ local function loadMain()
 		end
 
 		local checkpoint = pasteCheckpoint
-		if not resume and checkpoint and checkpoint.state ~= "idle" and tostring(checkpoint.house_id) == tostring(houseId) then
+		if checkpoint and checkpoint.state ~= "idle" and tostring(checkpoint.house_id) == tostring(houseId) then
 			local okCount, current = pcall(function() return cd.get("house_interior") end)
 			if not okCount or not current then return false end
 			local currentCount = countFurniture(current)
@@ -2375,7 +2489,6 @@ local function loadMain()
 				return false
 			end
 		end
-		if not resume then
 		persistCheckpoint({
 			state = "clearing",
 			house_id = tostring(houseId),
@@ -2400,11 +2513,9 @@ local function loadMain()
 			exitCurrentHouse()
 			return false
 		end
-		end
 
 		persistCheckpoint({
 			state = "pasting",
-			file = tostring(fileLabel),
 			house_id = tostring(houseId),
 			house_name = houseName,
 			started_at = os
@@ -2419,7 +2530,6 @@ local function loadMain()
 			end
 		end)
 		local callOk, pasteOk = pcall(function()
-			if resume then return false end
 			if mode == "slow" then
 				return pastehouseslow(houseData, checkTargetName)
 			end
@@ -2431,16 +2541,6 @@ local function loadMain()
 			pasteOk = false
 		end
 		if not checkTargetName() then pasteOk = false end
-		if checkTargetName() then
-			setAPStatus("Checking paste")
-			local checkOk, good, why = pcall(verifyAndFix, houseData, pasteOk == true, checkTargetName)
-			pasteOk = checkOk and good == true
-			if not pasteOk then
-				warn("[Auto Paste] Check failed: " .. tostring(checkOk and why or good))
-				Rayfield:Notify({ Title = "Paste Check", Content = tostring(checkOk and why or good), Duration = 8 })
-			end
-		end
-
 		if pasteOk ~= true then
 			Rayfield:Notify({ Title = "Auto Paste", Content = "Paste failed for " .. houseName .. "; queue item kept", Duration = 5 })
 			exitCurrentHouse()
@@ -2551,7 +2651,7 @@ local function loadMain()
 			refreshOwnedHouses()
 			local candidateIds = kaliremAP.buildCandidateIds()
 
-			if autoPasteSource == "loaded" and #candidateIds == 0 then
+			if #candidateIds == 0 then
 				return Rayfield:Notify({
 					Title = "Auto Paste",
 					Content = kaliremAP.enabled
@@ -2605,30 +2705,56 @@ local function loadMain()
 						task.wait(1)
 					end
 				elseif autoPasteSource == "filequeue" then
-					local total, done = #fileQueue, 0
-					while #fileQueue > 0 and autoPasteRunning and not stopFlag do
-						local entry = fileQueue[1]
-						setAPProg((done + 1) .. "/" .. total .. " - " .. entry.filename)
-						setAPStatus("Buying house")
+					local usedHouseIds = {}
+					local totalFiles = #fileQueue
+					local fileIndex = 1
+					local progressIndex = 0
 
-						local ok, houseId, info = pcall(buyHouseForQueue, entry.houseData)
-						local result = false
-						if ok and houseId then
-							result = pasteIntoHouse(houseId, info, entry.houseData, autoPasteMode,
-								getFileHouseType(entry.houseData), entry.filename)
+					while fileIndex <= #fileQueue and autoPasteRunning and not stopFlag do
+						local fileEntry = fileQueue[fileIndex]
+						local currentProgress = math.min(progressIndex + 1, totalFiles)
+						local fileType = getFileHouseType(fileEntry.houseData)
+						local matchedId = findMatchingHouse(fileType, candidateIds, usedHouseIds)
+
+						if not matchedId then
+							Rayfield:Notify({
+								Title = "Auto Paste",
+								Content = "No matching house for " ..
+									fileEntry.filename .. " [" .. fileType .. "], skipping",
+								Duration = 5,
+							})
+							progressIndex += 1
+							fileIndex += 1
+							continue
 						end
 
-						if result ~= true then
-							local reason = (not ok and tostring(houseId)) or (not houseId and info) or "Paste did not finish"
-							Rayfield:Notify({ Title = "Auto Paste", Content = "Queue stopped: " .. tostring(reason), Duration = 8 })
-							stopFlag = true
-							autoListAfterPaste = false -- so an unfinished house isn't traded
-							break
+						local houseName = autoPasteSelections[matchedId] or tostring(matchedId)
+						setAPProg(currentProgress ..
+							"/" .. totalFiles .. " - " .. fileEntry.filename .. " -> " .. houseName)
+
+						local pasteResult = pasteIntoHouse(matchedId, houseName, fileEntry.houseData, autoPasteMode,
+							fileType, fileEntry.filename)
+						if pasteResult == true then
+							progressIndex += 1
+							usedHouseIds[matchedId] = true
+
+							local removedOk = removeCompletedQueueEntry(fileEntry, fileIndex)
+							if not removedOk then
+								warn("[Auto Paste] Paste succeeded but queue removal failed for " ..
+									tostring(fileEntry.filename))
+							end
+							Rayfield:Notify({
+								Title = "Auto Paste",
+								Content = fileEntry.filename .. " -> " .. houseName .. " done",
+								Duration = 3,
+							})
+						elseif pasteResult == "type_mismatch" then
+							usedHouseIds[matchedId] = true
+						else
+							progressIndex += 1
+							fileIndex += 1
 						end
 
-						done += 1
-						removeCompletedQueueEntry(entry, 1)
-						Rayfield:Notify({ Title = "Auto Paste", Content = entry.filename .. " -> " .. info .. " done", Duration = 3 })
 						task.wait(1)
 					end
 				end
@@ -2845,12 +2971,28 @@ local function loadMain()
 
 		local houseId
 
-		-- reuse a bought house that was never pasted, so a retry doesn't buy twice
-		for _, house in pairs(ClientData.get("house_manager") or {}) do
-			if freshPurchases[tostring(house.house_id)]
-				and (house.kind == kind or isExactSameHouseType(houseType, house.building_type or house.kind)) then
-				houseId = house.house_id
-				break
+		-- Reuse a matching house already in the player's inventory before buying.
+		-- Prefer a fresh purchase left over by an interrupted run, then any manually
+		-- owned spare house of the required type that has not already been completed.
+		local manager = ClientData.get("house_manager") or {}
+		local spareHouseId = nil
+		for _, house in pairs(manager) do
+			local hid = house and house.house_id
+			local existingType = house and (house.building_type or house.kind or house.type)
+			local matches = existingType and isExactSameHouseType(houseType, existingType)
+			if hid and matches and not wasPreviouslyCompleted(hid) then
+				if freshPurchases[tostring(hid)] then
+					houseId = hid
+					break
+				elseif not spareHouseId then
+					spareHouseId = hid
+				end
+			end
+		end
+		if not houseId then
+			houseId = spareHouseId
+			if houseId then
+				print("[Cubix] Using manually owned spare house:", tostring(houseId), "for", tostring(houseType))
 			end
 		end
 
